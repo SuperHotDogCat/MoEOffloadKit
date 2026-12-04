@@ -35,7 +35,35 @@ gran        = allocation granularity (egm: query, usually 2 MiB; numa: page size
   - Pad the expert stride up to `gran`, but only if the kernel takes an expert stride argument.
     Triton fused_moe usually does; check the kernel.
   - For numa/uvm, page granularity is fine-grained enough that splitting at the nearest page
-    boundary is usually acceptable. One expert may then straddle two placements.
+    boundary is usually acceptable. One expert may then straddle two placements. Which side
+    gets the straddling page must be chosen explicitly (section 3).
+  - If the tensor would use `egm` but fails the check, consider switching that tensor to `numa`
+    instead of padding or grouping. See "Choosing between egm and numa" below.
+
+### Choosing between egm and numa (the `auto` backend)
+
+EGM is mapped with 2 MiB pages, and in practice that is the granularity of `cuMemCreate` and
+`cuMemMap`. It supports the per-expert placement of a model only when every expert slab is a
+multiple of that size. Decide per tensor, at load time, from the real shapes:
+
+```
+egm_gran = max(granularity(DEVICE prop), granularity(HOST_NUMA prop))   # query it, don't hard-code it
+page     = sysconf(_SC_PAGESIZE)
+
+for each per-expert tensor T that will be placed (w13, w2, placed scales/zeros/biases):
+    slab = prod(T.shape[1:]) * T.itemsize          # after TP/EP sharding and after any repack
+    if egm available and slab % egm_gran == 0:            backend[T] = egm
+    elif numa viable (HBM NUMA node + ATS, Phase 1):      backend[T] = numa   # page-level placement
+    elif kernel honors an expert stride:                  backend[T] = egm, stride padded to egm_gran
+    else:                                                 backend[T] = egm, experts placed in groups
+```
+
+- Use the slab size *after* sharding and repacking. The checkpoint shape may be aligned while the
+  shard each rank actually allocates is not.
+- Padding costs up to `egm_gran − 1` bytes per expert per tensor, which can be large for small
+  experts. Grouping changes which experts are on the GPU. Both are reasons to prefer `numa` when
+  it is viable.
+- Log the decision for every tensor and record it in the plan file.
 - Placement is easiest when the GPU-resident experts are a prefix `[0, k)`. That needs only two
   mappings. Arbitrary sets work too, as one mapping per run of consecutive experts with the
   same placement.
@@ -90,6 +118,9 @@ Notes:
   CUDA 12.x series. Verify it against the installed `cuda.h`.
 - If `cuMemCreate` with `HOST_NUMA` returns `CUDA_ERROR_NOT_SUPPORTED` or
   `CUDA_ERROR_INVALID_VALUE`, record it in the plan and fall back to the `numa` backend.
+- `len` and `off` above must be multiples of `gran`. If an expert slab is not a multiple, this
+  backend cannot place that tensor per expert. Use the decision rule in section 1 (usually: fall
+  back to `numa` for that tensor) rather than silently rounding runs to 2 MiB.
 - If the host-NUMA access descriptor is rejected, granting device access only is enough for GPU
   kernels. Load weights with `cuMemcpyHtoD` / `cudaMemcpy` (see section 6).
 - The CUDA guide notes that EGM is mapped with 2 MiB pages, so very large ranges can see more
@@ -110,14 +141,59 @@ memory on the CPU side, so combine it with a normal `cudaMalloc` for the GPU par
 ```c
 #include <numaif.h>
 #include <sys/mman.h>
+#include <unistd.h>
+#include <assert.h>
 
-void *p = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+const size_t pg = (size_t)sysconf(_SC_PAGESIZE);          // 64 KiB on many Grace kernels; never hard-code
+static size_t align_down(size_t x, size_t a) { return x / a * a; }
+static size_t align_up  (size_t x, size_t a) { return (x + a - 1) / a * a; }
+
+size_t total_mapped = align_up(total, pg);                 // mmap returns a page-aligned base
+void *p = mmap(NULL, total_mapped, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 unsigned long cpu_mask = 1UL << cpu_node, gpu_mask = 1UL << gpu_node;
-// for each run (offsets page-aligned):
-mbind((char*)p + off, len, MPOL_BIND, p_is_gpu ? &gpu_mask : &cpu_mask,
-      sizeof(unsigned long) * 8, MPOL_MF_STRICT | MPOL_MF_MOVE);
+
+// runs[0..n): maximal runs of same-placement experts, as byte ranges in the tensor:
+//   runs[i].begin = first_expert * slab, runs[i].end = (last_expert + 1) * slab.
+// Adjacent runs alternate GPU/CPU. Snap each interior boundary with the rule chosen in the design:
+//   GPU_UP   : GPU runs grow outward  -> the straddling page goes to HBM (budget may be exceeded)
+//   GPU_DOWN : GPU runs shrink inward -> the straddling page goes to CPU (budget is a hard bound)
+size_t prev_end = 0;
+for (int i = 0; i < n; i++) {
+    size_t b = prev_end;                                   // start = previous snapped end (no gaps/overlap)
+    size_t e;
+    if (i == n - 1) {
+        e = total_mapped;                                  // last run owns the tail of the last page
+    } else {
+        bool page_to_this_run = (runs[i].is_gpu == (rounding == GPU_UP));
+        e = page_to_this_run ? align_up(runs[i].end, pg) : align_down(runs[i].end, pg);
+        if (e < b) e = b;                                  // run shorter than a page collapsed
+    }
+    prev_end = e;
+    runs[i].mapped_begin = b; runs[i].mapped_end = e;      // keep for the effective-placement log
+    if (e == b) continue;                                  // nothing of its own: report under neighbour
+    assert(b % pg == 0 && (e - b) % pg == 0);
+    if (mbind((char*)p + b, e - b, MPOL_BIND, runs[i].is_gpu ? &gpu_mask : &cpu_mask,
+              sizeof(unsigned long) * 8, MPOL_MF_STRICT | MPOL_MF_MOVE) != 0)
+        /* report errno and fail loudly */;
+}
 // then first-touch / load weights from the CPU so pages get faulted in under the policy
 ```
+
+Why the alignment has to be explicit:
+
+- `mbind(2)` returns `EINVAL` if `addr` is not page-aligned, and the kernel rounds `len` **up** to
+  a page multiple without telling you. If you pass raw expert offsets, the first misaligned run
+  start fails. If you round only the starts down, the straddling page gets the policy of
+  whichever `mbind` call ran last. Either way the result is implicit and order-dependent.
+- Snapping every boundary once, with one rule, makes the ranges contiguous, non-overlapping and
+  page-aligned by construction. The `assert` documents that.
+- The effective placement differs from the requested one by at most one page per GPU/CPU
+  boundary. Log `Σ GPU bytes (effective) − Σ GPU bytes (requested)`, counted over the tensor
+  bytes `[0, total)` and not the tail padding up to `total_mapped`. It is ≥ 0 for `GPU_UP` and
+  ≤ 0 for `GPU_DOWN`. With a byte budget and `GPU_UP`, either subtract the worst case
+  (`boundaries × pg`) from the budget beforehand or report the overshoot.
+- If `slab % pg == 0` for a tensor, no boundary is misaligned and both rules give the same
+  result. Still go through the same function, so there is only one code path.
 
 - The GPU can dereference `p` directly when `cudaDevAttrPageableMemoryAccess == 1`.
   `cudaDevAttrPageableMemoryAccessUsesHostPageTables == 1` means ATS rather than HMM. Check
@@ -181,6 +257,11 @@ the GPU budget.
 
 - [ ] A `.to("cuda")`, `.contiguous()`, `.clone()` or quantizer post-process ran after placement
       and quietly copied the tensor back to HBM.
+- [ ] `egm` was forced onto a tensor whose slab is not a multiple of the 2 MiB granularity, and
+      the runs were silently rounded to 2 MiB, so different experts than intended ended up on
+      the GPU. Use `numa` for that tensor, or pad or group it and log the change.
+- [ ] `mbind` was called with unaligned `addr`/`len`, or without an explicit rounding rule for
+      boundary pages. Page size was hard-coded to 4 KiB on a 64 KiB-page kernel.
 - [ ] Companion per-expert tensors (scales, zeros, biases) were left out. Either place them the
       same way or keep them on the GPU if they are tiny.
 - [ ] The router's expert ids no longer match after reordering experts. Remap them, or don't

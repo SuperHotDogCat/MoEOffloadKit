@@ -34,7 +34,8 @@ command-line or config options** for them, so its users can choose the placement
 | `--moe-offload-counts PATH` | Routing statistics JSON `{layer_id: {expert_id: count}}`. Its presence enables offload. With the option absent, behavior is exactly as before. |
 | `--moe-offload-gpu-experts N` / `--moe-offload-gpu-experts-per-layer K` / `--moe-offload-gpu-budget-gib X` | How many experts stay in HBM: a total, a number per layer, or a byte budget (converted using the real per-expert size, which the software knows). |
 | `--moe-offload-policy global\|per-layer` | `global` (default): the hottest (layer, expert) pairs across all layers. `per-layer`: the top-k by count in every layer. |
-| `--moe-offload-backend egm\|numa\|uvm` | The memory mechanism (see below). |
+| `--moe-offload-backend auto\|egm\|numa\|uvm` | The memory mechanism (see below). `auto` (default) picks `egm` for each expert tensor whose per-expert slab fits the EGM granularity, and `numa` for the others (see Phase 3, "Backend(s)"). |
+| `--moe-offload-numa-rounding gpu-up\|gpu-down` (only if the `numa` backend is built) | How a page that straddles a GPU/CPU expert boundary is assigned when `mbind` ranges must be page-aligned (see Phase 3, "Granularity"). |
 
 Match the target's conventions: argparse flags and engine-args dataclass fields for vLLM and
 SGLang, `common/arg.cpp` options for llama.cpp, config fields or env vars for libraries. Plumb
@@ -57,8 +58,8 @@ can produce such a tensor. They differ in how placement is controlled and how re
 
 | Backend | Mechanism | Placement control | Notes |
 |---|---|---|---|
-| `egm` | `cuMemAddressReserve` one VA range; `cuMemCreate` per chunk with `CU_MEM_LOCATION_TYPE_DEVICE` or `CU_MEM_LOCATION_TYPE_HOST_NUMA`; then `cuMemMap` + `cuMemSetAccess` | Explicit and pinned; never migrates | Most deterministic. Chunk boundaries must be multiples of the allocation granularity (2 MiB). |
-| `numa` | `mmap` one range, then `mbind` sub-ranges to the CPU NUMA node or the GPU's NUMA node (GH200 exposes HBM as a NUMA node in default mode) | Kernel page policy | Pure host-side APIs; the GPU reaches the memory via ATS. Verify that the driver doesn't migrate pages. |
+| `egm` | `cuMemAddressReserve` one VA range; `cuMemCreate` per chunk with `CU_MEM_LOCATION_TYPE_DEVICE` or `CU_MEM_LOCATION_TYPE_HOST_NUMA`; then `cuMemMap` + `cuMemSetAccess` | Explicit and pinned; never migrates | Most deterministic, but coarse: chunk sizes and offsets must be multiples of the allocation granularity, which is 2 MiB in practice. Many models' per-expert slabs are not 2 MiB multiples, so the experts cannot be placed one by one without padding or grouping. |
+| `numa` | `mmap` one range, then `mbind` sub-ranges to the CPU NUMA node or the GPU's NUMA node (GH200 exposes HBM as a NUMA node in default mode) | Kernel page policy | Pure host-side APIs; the GPU reaches the memory via ATS. Fine-grained: works at the system page size (often 64 KiB on Grace, sometimes 4 KiB), so it is the **fallback for tensors that EGM's 2 MiB granularity cannot place per expert**. `mbind` needs page-aligned ranges, so boundaries between experts must be rounded explicitly. Verify that the driver doesn't migrate pages. |
 | `uvm` | `cudaMallocManaged` one range; `cudaMemAdvise(SetPreferredLocation)` per sub-range to the GPU or host NUMA, plus `SetAccessedBy(gpu)` | Advisory | Easiest to write. Must prefetch and verify placement, because migration is possible. |
 
 Read `references/backends.md` before designing. It has the exact API sequences, granularity
@@ -183,10 +184,32 @@ Decide and write down the following. If the user is reachable, which is always t
   `>= E`, negative counts, or a layer-numbering mismatch. The file's ids use the convention
   recorded in Phase 2, item 2. Write that convention into the option's help text. A typo must
   never silently fall back to putting everything on the GPU.
-- **Backend(s)**: default to `egm` for determinism, and keep `numa`/`uvm` behind the same
-  option if cheap. Phase 1 results may rule some out. Prefer one small native helper (a C++/CUDA
+- **Backend(s)**: prefer `egm` for determinism, but **do not assume EGM supports the model**.
+  EGM maps memory in 2 MiB chunks, so it can place experts one by one only when every per-expert
+  slab of a tensor is a multiple of the queried granularity. For each expert tensor of the real
+  model (`w13`, `w2`, and any companion scales, zero points or biases you place rather than keep
+  on the GPU), compute `slab_bytes = prod(shape[1:]) * itemsize` and check
+  `slab_bytes % egm_gran == 0`. Quantized or packed formats (MXFP4, GPTQ/AWQ packing, block-FP8
+  scales), unusual hidden/intermediate sizes and TP-sharded slabs often fail this check. Then
+  decide per tensor:
+  1. The slab is a multiple of `egm_gran`: use `egm`.
+  2. Otherwise, **consider falling back to `numa`** for that tensor. It places at page
+     granularity, so the effective placement stays very close to the requested one. It is viable
+     only if Phase 1 showed HBM as a CPU-less NUMA node and ATS (`pageableMemoryAccess=1`,
+     `usesHostPageTables=1`), and if placement holds after warm-up (Phase 5, item 3).
+  3. If `numa` is not viable, stay on `egm` and either pad the expert stride up to `egm_gran`
+     (only if the kernel honors an expert stride, and accept the wasted memory) or place
+     **groups** of experts. Grouping changes the effective placement, so log it. `uvm` is the
+     last resort.
+
+  Implement this as the `auto` backend value: decide per tensor at load time, from the real
+  shapes, and log which backend each tensor got and why. Mixing `egm` and `numa` tensors in one
+  model is fine, since each tensor is its own range. Explicit `egm`, `numa` and `uvm` values force
+  one backend, and forcing `egm` onto a misaligned tensor must fail loudly or log the
+  padding/grouping it applied. Record the per-tensor slab sizes and the decision table in the plan
+  file. Phase 1 results may rule some backends out. Prefer one small native helper (a C++/CUDA
   extension or a C file) that returns a tensor or buffer given
-  `(shape, dtype, per-expert placement list)`.
+  `(shape, dtype, per-expert placement list, backend)`.
 - **Mapping layout**: the placement is per layer and arbitrary, so the GPU experts in a layer
   generally aren't contiguous. Choose between these two options:
   1. Map each run of same-placement experts separately. No changes to the model, but more
@@ -200,6 +223,26 @@ Decide and write down the following. If the user is reachable, which is always t
   size (numa/uvm). If a slab is not a multiple, choose between padding the expert stride (only
   if the kernel honors strides) and rounding placement to groups, which changes the effective
   placement. Then log the effective placement rather than the requested one.
+- **`mbind` page alignment (numa backend): decide the rounding direction explicitly.** `mbind`
+  returns `EINVAL` unless `addr` is a multiple of the system page size
+  (`sysconf(_SC_PAGESIZE)`, not a hard-coded 4 KiB), and the kernel silently rounds `len` *up* to
+  a whole page. Passing raw expert byte offsets therefore either fails or quietly assigns the
+  straddling page to whichever run's `mbind` happened to cover it, depending on call order. The
+  design must choose one rule for every GPU/CPU boundary that is not page-aligned, and record it
+  in the plan:
+  - `gpu-up` (recommended default): round GPU runs **up**, outward to page boundaries, so the
+    straddling page goes to HBM. Every selected hot expert is served entirely from HBM. HBM use
+    can exceed the requested budget by at most `(number of GPU/CPU boundaries) × page_size`.
+  - `gpu-down`: round GPU runs **down**, inward, so the straddling page goes to the CPU. The HBM
+    budget is a hard upper bound, but the first and last bytes of some hot experts are read over
+    C2C.
+
+  Choose `gpu-down` when the byte budget is a hard limit, for example when the model barely fits.
+  Otherwise choose `gpu-up`. Expose the choice as the `--moe-offload-numa-rounding` option, or
+  fix it as a named constant if you don't add the option, but never leave it implicit. A run
+  shorter than a page can collapse to zero length after rounding. In that case, skip its `mbind`
+  and report that expert's bytes under the neighbouring placement. The exact algorithm is in
+  `references/backends.md`, section 3.
 - **Multi-GPU**: each rank offloads to its own nearest NUMA node. Global expert ids in the count
   file map to local ids under TP/EP.
 - **Non-goals for v1**: runtime re-placement, prefetching to HBM, and online profiling.
@@ -217,10 +260,21 @@ Decide and write down the following. If the user is reachable, which is always t
   `munmap`, or `cudaFree`), using a custom deleter.
 - Log the effective placement once at startup: per layer, the number of experts and GiB on the
   GPU vs. the CPU, and the weighted GPU hit rate, meaning the fraction of counted expert
-  accesses served from HBM. This is the main predictor of decode speed.
+  accesses served from HBM. This is the main predictor of decode speed. Also log, per tensor, the
+  backend that `auto` chose and why (slab size versus EGM granularity). For `numa` tensors, log
+  the page size, the rounding rule, how many boundaries were rounded, and the resulting
+  GPU-byte deviation from the requested placement.
+- For the `numa` backend, implement the page-alignment rule chosen in Phase 3 in one pure
+  function: `(run byte ranges, page_size, rounding) -> page-aligned ranges`. Before each `mbind`
+  call, assert that `addr % page_size == 0` and `len % page_size == 0`, and that the ranges don't
+  overlap and together cover the whole mapping. Never pass unaligned lengths and rely on the
+  kernel's implicit round-up.
 - Add a **CPU-only unit test** in the target's test framework for the selection function. Use a
-  small synthetic count file and compare against `plan_placement.py` run on the same file. This
-  runs anywhere, including the agent's machine in `--interactive` mode, so run it yourself.
+  small synthetic count file and compare against `plan_placement.py` run on the same file. If the
+  `numa` backend is built, also test the alignment function with slabs that are not
+  page multiples, for both rounding rules, with a run shorter than a page, and with a page size
+  of 4 KiB and of 64 KiB. These tests run anywhere, including the agent's machine in
+  `--interactive` mode, so run them yourself.
 - Write the GH200-side scripts for Phase 5 now, even in direct mode, so the verification is
   reproducible: `moe_offload/gh200/{build,unit_test,e2e_check,bench}.sh`. They launch the
   modified software with the new options, e.g. `--moe-offload-counts`.
@@ -243,7 +297,10 @@ or by the user's pasted output in `--interactive` mode. Verify in this order:
        [--expert-bytes B] (--gpu-experts N | --gpu-experts-per-layer K | --gpu-budget-gib X) \
        [--policy global|per-layer] -o expected_placement.json
    ```
-   Compare per layer, allowing for documented granularity rounding.
+   Compare per layer, allowing for documented granularity rounding. For `numa` tensors, pass
+   `--granularity $(getconf PAGESIZE)` so the alignment warning reflects the page size rather
+   than 2 MiB. The only expected differences are the boundary pages that the rounding rule
+   moved.
 3. **Placement is real.** Query the location of each chunk:
    `cuMemGetAllocationPropertiesFromHandle` for egm, `move_pages(…, NULL, status)` or
    `/proc/<pid>/numa_maps` for numa, and
@@ -272,8 +329,9 @@ Keep `MOE_OFFLOAD_PLAN.md` as the detailed record.
 
 ## Bundled files
 
-- `references/backends.md`: API sequences for egm/numa/uvm mixed-placement tensors, framework
-  wrapping and pitfalls. Read it before Phase 3.
+- `references/backends.md`: API sequences for egm/numa/uvm mixed-placement tensors, the
+  egm→numa fallback rule, `mbind` page-alignment rounding, framework wrapping and pitfalls. Read
+  it before Phase 3.
 - `references/frameworks.md`: where MoE weights live in common targets (vLLM, SGLang,
   llama.cpp, HF transformers, Megatron/DeepSpeed). Read it during Phase 2 if the target is one of
   these. Treat it as a starting hint and confirm against the actual code, since these projects
