@@ -66,19 +66,39 @@ int main() {
   int n = 0; if (cudaGetDeviceCount(&n) != cudaSuccess) { puts("no CUDA devices"); return 0; }
   cuInit(0);
   for (int d = 0; d < n; ++d) {
-    int pma = -1, pmaHost = -1, conc = -1, numa = -1;
+    int pma = -1, pmaHost = -1, conc = -1;
     cudaDeviceGetAttribute(&pma, cudaDevAttrPageableMemoryAccess, d);
     cudaDeviceGetAttribute(&pmaHost, cudaDevAttrPageableMemoryAccessUsesHostPageTables, d);
     cudaDeviceGetAttribute(&conc, cudaDevAttrConcurrentManagedAccess, d);
-#ifdef CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID
-    CUdevice cd; cuDeviceGet(&cd, d); cuDeviceGetAttribute(&numa, CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, cd);
+    char numaStr[64];
+    // CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID is an enumerator, not a macro, so #ifdef cannot detect it.
+    // The shell wrapper greps the cuda.h this nvcc uses and defines HAVE_HOST_NUMA_ID if present.
+#ifdef HAVE_HOST_NUMA_ID
+    {
+      int numa = -1; CUdevice cd;
+      CUresult r = cuDeviceGet(&cd, d);
+      if (r == CUDA_SUCCESS) r = cuDeviceGetAttribute(&numa, CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, cd);
+      if (r == CUDA_SUCCESS) snprintf(numaStr, sizeof numaStr, "%d", numa);
+      else snprintf(numaStr, sizeof numaStr, "error(CUresult=%d)", (int)r);
+    }
+#else
+    snprintf(numaStr, sizeof numaStr, "unavailable(cuda.h lacks CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID)");
 #endif
-    printf("dev %d: pageableMemoryAccess=%d usesHostPageTables(ATS)=%d concurrentManaged=%d hostNumaId=%d\n",
-           d, pma, pmaHost, conc, numa);
+    printf("dev %d: pageableMemoryAccess=%d usesHostPageTables(ATS)=%d concurrentManaged=%d hostNumaId=%s\n",
+           d, pma, pmaHost, conc, numaStr);
   }
 }
 EOF
-  if nvcc -o "$tmp/q" "$tmp/q.cu" -lcuda >/dev/null 2>&1; then "$tmp/q"; else echo "compile failed (skipped)"; fi
+  # Detect the enumerator in the cuda.h that *this* nvcc compiles against.
+  # Prefer nvcc's own include dir (resolving symlinks such as /usr/bin/nvcc), then common fallbacks.
+  nvcc_bin="$(readlink -f "$(command -v nvcc)" 2>/dev/null || command -v nvcc)"
+  defs=""
+  for inc in "$(dirname "$(dirname "$nvcc_bin")")/include" ${CUDA_HOME:+"$CUDA_HOME/include"} /usr/local/cuda/include; do
+    [ -r "$inc/cuda.h" ] || continue
+    grep -q CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID "$inc/cuda.h" && defs="-DHAVE_HOST_NUMA_ID"
+    break
+  done
+  if nvcc $defs -o "$tmp/q" "$tmp/q.cu" -lcuda >/dev/null 2>&1; then "$tmp/q"; else echo "compile failed (skipped)"; fi
   rm -rf "$tmp"
 fi
 
