@@ -4,7 +4,8 @@ TypeScript idioms for the design rules, in a workspace of packages.
 
 ## Declaring and enforcing a public interface
 
-- A package's public interface is its `exports` in `package.json`. Importing
+- A package's public interface is its `exports` in `package.json` (honored by
+  tsc under `moduleResolution` `nodenext` or `bundler`). Importing
   anything else from another package is an error, enforced by a graph checker
   (such as dependency-cruiser) that rejects deep and relative imports into
   another package.

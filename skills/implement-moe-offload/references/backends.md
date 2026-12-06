@@ -9,9 +9,9 @@ pages and have **not** been compiled here. Check the signatures against the inst
 because several CUDA memory APIs changed signature in CUDA 13. Check every return code.
 
 ## Contents
-1. Common layout math
+1. Common layout math and backend choice
 2. `egm`: CUDA VMM with `CU_MEM_LOCATION_TYPE_HOST_NUMA`
-3. `numa`: mmap + mbind over ATS
+3. `numa`: mmap + mbind over ATS (preferred)
 4. `uvm`: cudaMallocManaged + cudaMemAdvise
 5. Wrapping as a framework tensor
 6. Loading weights into the placed buffer
@@ -37,38 +37,48 @@ gran        = allocation granularity (egm: query, usually 2 MiB; numa: page size
   - For numa/uvm, page granularity is fine-grained enough that splitting at the nearest page
     boundary is usually acceptable. One expert may then straddle two placements. Which side
     gets the straddling page must be chosen explicitly (section 3).
-  - If the tensor would use `egm` but fails the check, consider switching that tensor to `numa`
-    instead of padding or grouping. See "Choosing between egm and numa" below.
+  - This is why `numa` is the preferred backend: page granularity places almost every model per
+    expert, while few models' slabs are 2 MiB multiples. See "Choosing the backend" below.
 
-### Choosing between egm and numa (the `auto` backend)
+### Choosing the backend (the `auto` value): numa first, egm as fallback
 
-EGM is mapped with 2 MiB pages, and in practice that is the granularity of `cuMemCreate` and
-`cuMemMap`. It supports the per-expert placement of a model only when every expert slab is a
-multiple of that size. Decide per tensor, at load time, from the real shapes:
+`numa` places at the system page size, so it supports per-expert placement for almost every
+model. EGM is mapped with 2 MiB pages, and in practice that is the granularity of `cuMemCreate`
+and `cuMemMap`, so it supports per-expert placement only when every expert slab is a multiple
+of that size, which few models satisfy. Prefer `numa` whenever the system allows it, and fall
+back to `egm` per tensor otherwise:
 
 ```
-egm_gran = max(granularity(DEVICE prop), granularity(HOST_NUMA prop))   # query it, don't hard-code it
+egm_gran = max(MINIMUM granularity(DEVICE prop), MINIMUM granularity(HOST_NUMA prop))   # query it, do not hard-code it
 page     = sysconf(_SC_PAGESIZE)
 
 for each per-expert tensor T that will be placed (w13, w2, placed scales/zeros/biases):
     slab = prod(T.shape[1:]) * T.itemsize          # after TP/EP sharding and after any repack
-    if egm available and slab % egm_gran == 0:            backend[T] = egm
-    elif numa viable (HBM NUMA node + ATS, Phase 1):      backend[T] = numa   # page-level placement
-    elif kernel honors an expert stride:                  backend[T] = egm, stride padded to egm_gran
-    else:                                                 backend[T] = egm, experts placed in groups
+    if numa viable (driver NUMA mode, HBM NUMA node, ATS):  backend[T] = numa   # page-level placement
+    elif egm available and slab % egm_gran == 0:            backend[T] = egm
+    elif egm available and kernel honors an expert stride:  backend[T] = egm, stride padded to egm_gran
+    elif egm available:                                     backend[T] = egm, experts placed in groups
+    else:                                                   backend[T] = uvm
 ```
 
 - Use the slab size *after* sharding and repacking. The checkpoint shape may be aligned while the
   shard each rank actually allocates is not.
 - Padding costs up to `egm_gran − 1` bytes per expert per tensor, which can be large for small
-  experts. Grouping changes which experts are on the GPU. Both are reasons to prefer `numa` when
-  it is viable.
+  experts. Grouping changes which experts are on the GPU. Both are reasons to prefer `numa`.
+- If `numa` is not viable only because the driver is in CDMM, ask the user whether switching to
+  NUMA mode is possible before falling back (section 3).
 - Log the decision for every tensor and record it in the plan file.
 - Placement is easiest when the GPU-resident experts are a prefix `[0, k)`. That needs only two
   mappings. Arbitrary sets work too, as one mapping per run of consecutive experts with the
   same placement.
 
 ## 2. `egm`: CUDA VMM with host-NUMA physical memory
+
+The name follows the CUDA Programming Guide, which calls `HOST_NUMA` allocations on C2C
+platforms "Extended GPU Memory (EGM)". On bare-metal GH200 it needs no special EGM mode, BIOS
+setting or virtualization; it is not the hypervisor vEGM feature (`nvgrace-egm`). Note also that
+EGM is not what gives C2C bandwidth: any host memory the GPU reads over C2C (the `numa` backend
+included) gets it. What this backend adds is explicit, pinned placement in one VA range.
 
 This is the most deterministic backend. Physical pages are pinned, and the driver never
 migrates them.
@@ -87,8 +97,11 @@ cpuProp.type = CU_MEM_ALLOCATION_TYPE_PINNED;
 cpuProp.location.type = CU_MEM_LOCATION_TYPE_HOST_NUMA; cpuProp.location.id = numaId;
 
 size_t g1, g2;
-cuMemGetAllocationGranularity(&g1, &gpuProp, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED);
-cuMemGetAllocationGranularity(&g2, &cpuProp, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED);
+// cuMemCreate sizes and cuMemMap offsets/sizes must be multiples of the MINIMUM granularity.
+// RECOMMENDED is only a performance hint (may be larger): use it for the reservation alignment,
+// never as the divisibility test, or tensors that EGM could place get rejected.
+cuMemGetAllocationGranularity(&g1, &gpuProp, CU_MEM_ALLOC_GRANULARITY_MINIMUM);
+cuMemGetAllocationGranularity(&g2, &cpuProp, CU_MEM_ALLOC_GRANULARITY_MINIMUM);
 size_t gran = max(g1, g2);                         // chunk sizes/offsets must be multiples
 
 CUdeviceptr base;
@@ -101,12 +114,17 @@ for (each run [off, off+len) with placement p) {
     cuMemRelease(h);   // mapping keeps the memory alive; freed on cuMemUnmap
 }
 
-CUmemAccessDesc acc[2] = {0};
-acc[0].location.type = CU_MEM_LOCATION_TYPE_DEVICE;    acc[0].location.id = dev;
-acc[0].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-acc[1].location.type = CU_MEM_LOCATION_TYPE_HOST_NUMA; acc[1].location.id = numaId;  // optional: CPU access
-acc[1].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-cuMemSetAccess(base, total_padded, acc, 1 /* or 2 */);  // missing access => fault on use
+// GPU access for the whole range (missing access => undefined behaviour / fault on use).
+CUmemAccessDesc devAcc = {0};
+devAcc.location.type = CU_MEM_LOCATION_TYPE_DEVICE; devAcc.location.id = dev;
+devAcc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+cuMemSetAccess(base, total_padded, &devAcc, 1);
+// Optional CPU access: HOST_NUMA accessibility may only be set on HOST_NUMA allocations,
+// so grant it per CPU run, never over the mixed range (the driver rejects that).
+CUmemAccessDesc hostAcc = {0};
+hostAcc.location.type = CU_MEM_LOCATION_TYPE_HOST_NUMA;  // id is ignored for HOST_NUMA
+hostAcc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+for (each CPU run [off, off+len)) cuMemSetAccess(base + off, len, &hostAcc, 1);
 
 // teardown
 cuMemUnmap(base, total_padded);
@@ -114,13 +132,20 @@ cuMemAddressFree(base, total_padded);
 ```
 
 Notes:
-- Requires a CUDA version that has `CU_MEM_LOCATION_TYPE_HOST_NUMA`, which was added in the
-  CUDA 12.x series. Verify it against the installed `cuda.h`.
+- Requires CUDA 12.2 or later (`CU_MEM_LOCATION_TYPE_HOST_NUMA` and
+  `CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID` were added there; the attribute returns -1 on a system
+  without NUMA). CUDA 12.9 adds `CU_DEVICE_ATTRIBUTE_HOST_NUMA_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED`
+  to check support up front. CUDA 13.0 adds `CU_MEM_LOCATION_TYPE_HOST` (NUMA-agnostic host
+  VMM). Verify against the installed `cuda.h`, and guard with `#if CUDA_VERSION >= ...`
+  (these names are enumerators, not macros, so `#ifdef` does not work).
+- To verify placement later, the handles are already released: use
+  `cuMemRetainAllocationHandle(&h, base + off)`, then `cuMemGetAllocationPropertiesFromHandle`,
+  then `cuMemRelease(h)`.
 - If `cuMemCreate` with `HOST_NUMA` returns `CUDA_ERROR_NOT_SUPPORTED` or
-  `CUDA_ERROR_INVALID_VALUE`, record it in the plan and fall back to the `numa` backend.
+  `CUDA_ERROR_INVALID_VALUE`, record it in the plan and fall back to `uvm`.
 - `len` and `off` above must be multiples of `gran`. If an expert slab is not a multiple, this
-  backend cannot place that tensor per expert. Use the decision rule in section 1 (usually: fall
-  back to `numa` for that tensor) rather than silently rounding runs to 2 MiB.
+  backend cannot place that tensor per expert. Pad the stride or group experts as in section 1,
+  and log it, rather than silently rounding runs to 2 MiB.
 - If the host-NUMA access descriptor is rejected, granting device access only is enough for GPU
   kernels. Load weights with `cuMemcpyHtoD` / `cudaMemcpy` (see section 6).
 - The CUDA guide notes that EGM is mapped with 2 MiB pages, so very large ranges can see more
@@ -133,10 +158,15 @@ Notes:
 
 ## 3. `numa`: mmap + mbind, GPU access via ATS
 
-GH200 in its default mode exposes HBM to Linux as a NUMA node, typically node 1 on a single
-GH200, with the Grace CPU memory on node 0. Confirm this with `numactl -H`. Some driver modes,
-such as CDMM, hide HBM from the OS. If HBM is not a NUMA node, this backend can only place
-memory on the CPU side, so combine it with a normal `cudaMalloc` for the GPU part or use `egm`.
+In the driver's NUMA mode (`NVreg_CoherentGPUMemoryMode=numa`, the default before driver R615 /
+CUDA 13.4), GH200 exposes HBM as a CPU-less NUMA node, typically node 1 on a single GH200, with
+Grace memory on node 0. From R615 on (and in GPU Operator deployments from driver 580.65.06) the
+default is CDMM (Coherent Driver-based Memory Management): the GPU NUMA node exists but holds no
+memory, `mbind`/`numactl` cannot place pages in HBM, and system-allocated pages are never
+migrated to the GPU. Check with `grep -i coherent /proc/driver/nvidia/params` and
+`numactl -H`. Under CDMM this backend can only place memory on the CPU side, so it cannot build
+a mixed single range: use `egm` (with padding or grouping) or `uvm` instead, or ask the user
+whether switching the driver to NUMA mode is acceptable (it needs a driver reload or reboot).
 
 ```c
 #include <numaif.h>
@@ -173,7 +203,8 @@ for (int i = 0; i < n; i++) {
     if (e == b) continue;                                  // nothing of its own: report under neighbour
     assert(b % pg == 0 && (e - b) % pg == 0);
     if (mbind((char*)p + b, e - b, MPOL_BIND, runs[i].is_gpu ? &gpu_mask : &cpu_mask,
-              sizeof(unsigned long) * 8, MPOL_MF_STRICT | MPOL_MF_MOVE) != 0)
+              numa_max_node() + 2 /* maxnode: kernel uses maxnode-1 bits */,
+              MPOL_MF_STRICT | MPOL_MF_MOVE) != 0)
         /* report errno and fail loudly */;
 }
 // then first-touch / load weights from the CPU so pages get faulted in under the policy
@@ -221,11 +252,17 @@ for (each run) {
 cudaMemPrefetchAsync(p + off, len, p_is_gpu ? gpu : cpu, /*flags*/0, stream);
 ```
 
+- Cast to `char *` for the offset arithmetic (`(char *)p + off`); `void *` arithmetic is not
+  valid C++.
 - The signatures of `cudaMemAdvise` and `cudaMemPrefetchAsync` taking `cudaMemLocation` are the
-  `_v2` forms in CUDA 12.x and the default forms in CUDA 13. Match the installed headers.
-- Placement is only advisory. Verify it with
-  `cudaMemRangeGetAttribute(..., cudaMemRangeAttributePreferredLocation / LastPrefetchLocation, ...)`
-  and with the HBM usage reported by `nvidia-smi` after warm-up.
+  `_v2` forms in CUDA 12.2–12.x and the default forms in CUDA 13. Match the installed headers.
+- `SetAccessedBy` accepts only `Device` or `Host` locations, not `HostNuma`.
+- Placement is only advisory. Verify it with `cudaMemRangeGetAttribute` using
+  `cudaMemRangeAttributePreferredLocationType/Id` and `cudaMemRangeAttributeLastPrefetchLocationType/Id`
+  (the plain `PreferredLocation` / `LastPrefetchLocation` attributes return a single int and
+  cannot report a host NUMA node; both report what was requested, not residency). With CUDA
+  13.4+, `cudaMemGetLocationInfo` reports actual residency. Also check HBM usage in
+  `nvidia-smi` after warm-up.
 
 ## 5. Wrapping as a framework tensor
 
@@ -233,7 +270,8 @@ cudaMemPrefetchAsync(p + off, len, p_is_gpu ? gpu : cpu, /*flags*/0, stream);
   `torch::from_blob(ptr, sizes, strides, deleter, options.device(torch::kCUDA, dev))`. The
   deleter runs the backend's teardown. Avoid `CUDAPluggableAllocator`, because it replaces the
   allocator for *all* allocations. Note that `torch.cuda.memory_allocated()` will not count
-  this memory, so measure with `nvidia-smi` or `cudaMemGetInfo`.
+  this memory, so measure with `nvidia-smi` or `cudaMemGetInfo` (egm/uvm), or the HBM NUMA node
+  in `numastat -p <pid>` (numa).
   - For `nn.Parameter`, use `Parameter(tensor, requires_grad=False)` for inference.
   - Some PyTorch code paths call `cudaPointerGetAttributes`. For `numa`/`uvm` pointers, that
     reports host or managed memory, and a few checks may complain. Kernels such as Triton and

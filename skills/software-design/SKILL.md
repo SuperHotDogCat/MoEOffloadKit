@@ -14,7 +14,8 @@ Loose coupling and clear ownership follow.
 
 These rules are language- and codebase-independent. Read the reference for your
 language ([Python](references/python.md), [Go](references/go.md),
-[TypeScript](references/typescript.md), [Rust](references/rust.md)); a codebase's
+[TypeScript](references/typescript.md), [Rust](references/rust.md),
+[C++](references/cpp.md), [CUDA](references/cuda.md)); a codebase's
 own tools, thresholds and module graph belong in its own skill, so load it too.
 
 ## Design checkpoint

@@ -7,9 +7,11 @@ Python idioms for the design rules.
 - Give each package one public module (an `api` module or the package
   `__init__`) and keep everything else underscore-private or unexported.
 - Python cannot hide a module, so enforce the surface with a module-boundary
-  tool (such as tach or import-linter) that declares each module's allowed
-  dependencies and exposed interface and fails on an undeclared edge or a
-  cycle.
+  tool that fails on an undeclared edge or a cycle: tach (`depends_on`,
+  `[[interfaces]]` for the exposed surface, and
+  `forbid_circular_dependencies = true`, which is off by default) or
+  import-linter contracts (`layers`, `forbidden`, `protected`,
+  `acyclic_siblings`).
 - Declare a new or split module's interface the same way existing ones are
   declared; a module that lacks a declaration is not license for the next.
 - Add a dependency edge in the same change as the import, and prefer
@@ -17,9 +19,10 @@ Python idioms for the design rules.
 
 ## Size cues
 
-A size limit is a cue to ask rule 5, not a reason to split. Configure file
-length, function complexity (`C901`), branches, statements and arguments
-(Ruff's `PLR` rules) in the linter, so the numbers live in one place.
+A size limit is a cue to ask rule 5, not a reason to split. Configure function
+complexity (`C901`), branches, statements and arguments (Ruff's `PLR0912`,
+`PLR0915`, `PLR0913`/`PLR0917`) in the linter, so the numbers live in one
+place. Ruff has no file-length rule; add a separate check if you need one.
 
 ## Idioms
 

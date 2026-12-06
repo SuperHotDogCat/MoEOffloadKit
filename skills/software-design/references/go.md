@@ -5,8 +5,8 @@ Go idioms for the design rules, in a module of packages.
 ## Declaring and enforcing a public interface
 
 - A package's public interface is its exported identifiers. Put everything else
-  in unexported names or an `internal` directory, which the compiler keeps
-  other modules out of.
+  in unexported names or an `internal` directory, which the go command lets
+  only packages under internal's parent directory import.
 - Enforce import direction with a checker over the package graph (such as
   `depguard` or a custom analyzer in the linter), not by convention.
 
@@ -27,7 +27,8 @@ length, cyclomatic complexity and parameter counts in the linter
   - *Closed unions.* Model a lifecycle as an interface with an unexported
     method, so only the declaring package implements it, and one struct per
     state. Switch over it with an exhaustiveness linter (`exhaustive` for
-    enums, `go-sumtype` for sealed interfaces), because the compiler does not
+    enums, `gochecksumtype` in golangci-lint for sealed interfaces marked
+    `//sumtype:decl`), because the compiler does not
     check it. Make the zero value invalid or meaningful, since `var x T`
     always compiles.
   - *Identifiers.* A defined type (`type CommitID string`), not an alias and

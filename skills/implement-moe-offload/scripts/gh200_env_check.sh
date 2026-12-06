@@ -17,10 +17,13 @@ section "GPU / driver"
 if have nvidia-smi; then
   nvidia-smi --query-gpu=index,name,memory.total,memory.used,driver_version --format=csv
   echo
-  nvidia-smi -q | grep -iE 'Addressing Mode|CUDA Version|Product Name' | sort -u
+  nvidia-smi -q | grep -iE 'Addressing Mode|CUDA (UMD )?Version|(Driver|KMD) Version|Product Name' | sort -u
 else
   echo "nvidia-smi not found (not a GPU machine?)"
 fi
+echo
+echo "CoherentGPUMemoryMode (numa = HBM onlined as a NUMA node; driver/CDMM = not):"
+grep -i coherent /proc/driver/nvidia/params 2>/dev/null || echo "  (not reported)"
 
 section "CUDA toolkit"
 if have nvcc; then nvcc --version | tail -n 2; else echo "nvcc not found"; fi
@@ -84,8 +87,20 @@ int main() {
 #else
     snprintf(numaStr, sizeof numaStr, "unavailable(cuda.h lacks CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID)");
 #endif
-    printf("dev %d: pageableMemoryAccess=%d usesHostPageTables(ATS)=%d concurrentManaged=%d hostNumaId=%s\n",
-           d, pma, pmaHost, conc, numaStr);
+    char vmmStr[64];
+#if CUDA_VERSION >= 12090
+    {
+      int v = -1; CUdevice cd;
+      CUresult r = cuDeviceGet(&cd, d);
+      if (r == CUDA_SUCCESS) r = cuDeviceGetAttribute(&v, CU_DEVICE_ATTRIBUTE_HOST_NUMA_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, cd);
+      if (r == CUDA_SUCCESS) snprintf(vmmStr, sizeof vmmStr, "%d", v);
+      else snprintf(vmmStr, sizeof vmmStr, "error(CUresult=%d)", (int)r);
+    }
+#else
+    snprintf(vmmStr, sizeof vmmStr, "unavailable(CUDA < 12.9)");
+#endif
+    printf("dev %d: pageableMemoryAccess=%d usesHostPageTables(ATS)=%d concurrentManaged=%d hostNumaId=%s hostNumaVmmSupported=%s\n",
+           d, pma, pmaHost, conc, numaStr, vmmStr);
   }
 }
 EOF
@@ -105,4 +120,5 @@ fi
 section "Verdict hints"
 echo "- GH200 expected: aarch64, 'Addressing Mode: ATS', pageableMemoryAccess=1, usesHostPageTables=1."
 echo "- egm backend needs CU_MEM_LOCATION_TYPE_HOST_NUMA in cuda.h and a valid hostNumaId."
-echo "- numa backend with GPU-side mbind needs HBM visible as a CPU-less NUMA node."
+echo "- numa backend with GPU-side mbind needs CoherentGPUMemoryMode=numa and an HBM-sized CPU-less node;"
+echo "  in CDMM (the default from driver R615 / CUDA 13.4) the GPU node shows 0 MB and mbind cannot place pages in HBM."

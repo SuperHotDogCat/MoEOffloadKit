@@ -8,15 +8,20 @@ Rust idioms for the design rules, in a workspace of crates.
   re-export the surface with `pub use`; use `pub(crate)` for anything shared
   inside the crate. Turn on the `unreachable_pub` lint to catch `pub` items the
   crate does not export.
-- Crate dependencies are the enforced graph: Cargo rejects cycles between
-  crates. Split a crate when its modules need one-way dependencies held by the
-  compiler, and check the allowed edges with `cargo deny` or a workspace test.
+- Crate dependencies are the enforced graph: Cargo rejects cycles among normal
+  dependencies (dev-dependencies may form cycles). Split a crate when its
+  modules need one-way dependencies held by the compiler, and check the allowed
+  edges with a workspace test over `cargo metadata`, or `cargo deny`
+  (`bans.deny` with `wrappers`) for crates only some may depend on.
 
 ## Size cues
 
-A size limit is a cue to ask rule 5, not a reason to split. Configure function
-length, cognitive complexity and argument counts in `clippy.toml`, so the
-numbers live in one place.
+A size limit is a cue to ask rule 5, not a reason to split. Set the thresholds in
+`clippy.toml` (`too-many-lines-threshold`, `too-many-arguments-threshold`,
+`cognitive-complexity-threshold`), so the numbers live in one place, and turn
+the lints on in `[lints.clippy]`: `too_many_lines` (pedantic) and
+`cognitive_complexity` (restriction) are off by default, and only
+`too_many_arguments` warns by default.
 
 ## Idioms
 

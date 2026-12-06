@@ -115,7 +115,7 @@ Python checks protocol order only at runtime. Bounded waits remain policy, but
 Give each operation on an external system a closed union with a variant for
 every real state of that system, including intermediate ones. Cancel is
 `Confirmed | Requested(job_id) | Lost`, not done or error: a cancelled Slurm
-job stays COMPLETING for 30 to 40 seconds and reports as running, and an
+job can stay COMPLETING for tens of seconds and reports as running, and an
 outcome with no "requested, unconfirmed" variant forced an error that ended a
 user-stopped run. Match unions exhaustively with `assert_never`, so the type checker
 enforces it. Parse, do not validate: the boundary parses a response into a proof type,
