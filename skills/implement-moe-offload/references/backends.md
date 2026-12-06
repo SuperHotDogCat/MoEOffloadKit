@@ -180,6 +180,7 @@ static size_t align_up  (size_t x, size_t a) { return (x + a - 1) / a * a; }
 
 size_t total_mapped = align_up(total, pg);                 // mmap returns a page-aligned base
 void *p = mmap(NULL, total_mapped, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+madvise(p, total_mapped, MADV_NOHUGEPAGE);                 // before any mbind or touch: see "Transparent huge pages" below
 unsigned long cpu_mask = 1UL << cpu_node, gpu_mask = 1UL << gpu_node;
 
 // runs[0..n): maximal runs of same-placement experts, as byte ranges in the tensor:
@@ -237,6 +238,37 @@ Why the alignment has to be explicit:
   `/proc/<pid>/numa_maps` or `move_pages(pid, n, pages, NULL, status, 0)` to confirm the
   placement held. If it did not, try `cudaMemAdvise` on the range, or use `egm`.
 - Grace kernels often use 64 KiB base pages. Use `sysconf(_SC_PAGESIZE)` for alignment.
+
+### Transparent huge pages
+
+`mbind(MPOL_BIND, MPOL_MF_STRICT | MPOL_MF_MOVE)` sets the policy for future faults. Pages that
+already exist keep their node, and on some kernels the call still returns 0, even with
+`MPOL_MF_STRICT`. A huge page is the dangerous case.
+
+With THP set to `always` (common on Grace; the PMD huge page is **512 MiB** on 64 KiB-page
+kernels, 2 MiB on 4 KiB ones), the first touch anywhere in a huge-page-aligned block whose VMA
+covers the whole block faults the entire block onto that VMA's node. If ranges are bound lazily,
+for example one tensor at a time while earlier tensors are already being written, a touch near
+the end of one tensor can fault a huge page that also covers the start of a tensor whose ranges
+are not bound yet. The later `mbind` of that tensor's device ranges then leaves those pages on
+the host node.
+
+This happened in a llama.cpp implementation with one mapping for all expert tensors, where
+writing a tensor's padding was the first touch. One 512 MiB huge page kept 23 of a tensor's 24
+device ranges, 131 MiB, on the host node. The x86 test machine (2 MiB THP) migrated correctly in
+the same situation, so this does not reproduce off the GH200.
+
+Rules:
+- Call `madvise(p, len, MADV_NOHUGEPAGE)` on the whole mapping right after `mmap`, before any
+  `mbind` or touch. 512 MiB huge pages rarely fit inside a run of same-placement experts, so
+  this costs nothing in practice.
+- Bind **every** range of a mapping before any page of it is touched. One mapping per tensor,
+  with all its ranges bound and then populated (`MADV_POPULATE_WRITE` or the weight copy), is
+  the simplest way to get there.
+- Before each `mbind`, `mincore` the range: resident pages mean something touched it too early.
+  Warn with the count.
+- Verify with `move_pages` over every placed range after load (SKILL.md, Phase 5, item 3).
+  Per-node totals from `numa_maps` can hide this.
 
 ## 4. `uvm`: cudaMallocManaged + cudaMemAdvise
 
@@ -300,6 +332,11 @@ the GPU budget.
       the GPU. Use `numa` for that tensor, or pad or group it and log the change.
 - [ ] `mbind` was called with unaligned `addr`/`len`, or without an explicit rounding rule for
       boundary pages. Page size was hard-coded to 4 KiB on a 64 KiB-page kernel.
+- [ ] `numa`: transparent huge pages left on, or ranges bound lazily after other parts of the
+      mapping were already touched. A huge page faulted early keeps later device ranges on the
+      host node, and `mbind` still returns 0 (section 3, "Transparent huge pages").
+- [ ] Placement verified only through per-node totals (`numa_maps`, `numastat`, `nvidia-smi`),
+      not page by page over every placed range.
 - [ ] Companion per-expert tensors (scales, zeros, biases) were left out. Either place them the
       same way or keep them on the GPU if they are tiny.
 - [ ] The router's expert ids no longer match after reordering experts. Remap them, or don't

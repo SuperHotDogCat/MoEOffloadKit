@@ -371,7 +371,16 @@ Then decide:
   function: `(run byte ranges, page_size, rounding) -> page-aligned ranges`. Before each `mbind`
   call, assert that `addr % page_size == 0` and `len % page_size == 0`, and that the ranges don't
   overlap and together cover the whole mapping. Never pass unaligned lengths and rely on the
-  kernel's implicit round-up.
+  kernel's implicit round-up. Disable transparent huge pages on the mapping and bind every range
+  before any page of it is touched (references/backends.md, section 3, "Transparent huge
+  pages"): `mbind` returns success but does not move pages that already exist.
+- Build a **page-residency check** into the placement helper: after the weights are loaded,
+  query the node or location of every page of every placed range (`move_pages` for numa, the
+  allocation properties for egm) and count device-range pages off the GPU node and host-range
+  pages off the CPU node. Run it at load time if it is cheap enough for this model size (one
+  `move_pages` call per range), otherwise behind an environment variable that the Phase 5
+  scripts set. Log the counts with a few sample offsets, and fail or warn loudly when either
+  count is non-zero.
 - Add a **CPU-only unit test** in the target's test framework for the selection function. Use a
   small synthetic count file and compare against `plan_placement.py` run on the same file. If the
   `numa` backend is built, also test the alignment function with slabs that are not
@@ -414,9 +423,21 @@ or by the user's pasted output in `--interactive` mode. Verify in this order:
    dropped by the expected offloaded GiB: `nvidia-smi` for egm/uvm, and the HBM NUMA node in
    `numastat` for numa. Re-check **after** a warm-up
    run, because migrations only show up after access.
+
+   Totals are not enough. `numa_maps`, `numastat` and `nvidia-smi` give per-node sums, which can
+   hide a misplacement of about 1% (in one run, a single transparent huge page kept 131 MiB of
+   device ranges on the host node, and the totals looked plausible). Run the page-residency check
+   from Phase 4 over **every placed range**, right after load and again after the warm-up. The
+   counts of device-range pages off the GPU node and host-range pages off the CPU node must both
+   be zero. Also compare the resident GPU-node bytes with the placement log's effective GPU
+   bytes, which must agree to the page. If they don't, find out which pages are wrong (tensor,
+   range, offset) before moving on.
 4. **Correctness**: run the same prompts or inputs with offload off and on. The outputs must be
-   identical, or within the numerical tolerance of the target's own tests. Also run the target's
-   existing MoE tests.
+   identical, or within the numerical tolerance of the target's own tests. Greedy text alone is
+   a weak check, because a short generation can match even when some logits differ. Also compare
+   **perplexity** (or the target's evaluation loss or logprobs) on the same text, chunks and
+   context size with offload off and on. With identical kernels it should match exactly; record
+   both values in the plan. Also run the target's existing MoE tests.
 5. **Load-time peak and defaults.** Record peak HBM *during* model load with offload on, and
    check that it stays below the HBM size for a model that does not fit without offload. Launch
    once with the target's default settings plus only the offload options, and confirm it starts
