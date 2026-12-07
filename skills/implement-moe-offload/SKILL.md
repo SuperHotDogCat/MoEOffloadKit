@@ -481,7 +481,7 @@ Keep `MOE_OFFLOAD_PLAN.md` as the detailed record.
 
 ## Bundled files
 
-- `references/ground-rules.md`: the seven ground rules with their reasoning and specifics.
+- `references/ground-rules.md`: the eight ground rules with their reasoning and specifics.
   Read it before Phase 2.
 - `references/repo-archetypes.md`: the three integration archetypes (A: offload exists and
   the GPU computes; B: offload exists and the CPU computes; C: no offload) and the default
