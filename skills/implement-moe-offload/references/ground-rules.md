@@ -57,9 +57,40 @@ step in the phases below.
 6. **Reuse before adding.** Prefer existing options, config fields, allocators, loaders,
    logging, error macros and test infrastructure over new ones. Add a new option or mechanism
    only when nothing existing fits, and record in the design why reuse was not possible.
+   Stating the rule is not enough. In one run it was in place and the design still added seven
+   options beside existing ones that meant the same thing. A run that went option by option
+   added two. Do it option by option:
+   - **Reuse table.** List the target's existing budget, CPU-offload, expert-cache and loading
+     options (Phase 2, item 7), including every option the user named. Give each a row in the
+     design with one outcome:
+     - reused, with its new meaning under offload (llama.cpp's `--moe-cache-mib` becomes the
+       budget);
+     - composes, with how (`--n-cpu-moe` and `-ot` layers stay on the CPU and are not placed);
+     - has no effect with offload, with the warning the user sees (it is never silently
+       ignored);
+     - incompatible, with the error.
+   - **Justify each new option** by naming the existing options it could not be, and state the
+     total number of new options.
+   - **One value, no option.** An option needs at least two meaningful values in this build.
+     With only the `numa` backend built there is no backend option; with the rounding rule fixed
+     as a named constant there is no rounding option.
 7. **Support multiple GPUs where feasible.** If the target runs with tensor, expert or pipeline
    parallelism, make offload work there too: each rank places its own (local) experts, on its
    own GPU's nearest CPU NUMA node, with the budget meaning per GPU unless the target's
    conventions say otherwise, and placement computed identically on every rank. If a
    multi-GPU mode cannot be supported in this change, make the combination fail at startup
    with a clear message, and say so in the report.
+8. **Measure with real counts and against every existing offload mode.**
+   - **Real counts.** In recon, find out whether the target already records router decisions:
+     an expert-selection trace (llama.cpp's MoE cache trace, `LLAMA_MOE_CACHE_TRACE`), router
+     logging, expert-load statistics for EP balancing, or a profiling hook. If it does, write a
+     small converter to the count-file format. Collect counts on a calibration text, and
+     separately on an evaluation text for a held-out hit rate.
+   - **Why.** In one run, real counts decoded 17-26% faster than synthetic counts at the same
+     budget, which is more than any design difference between implementations. With synthetic
+     counts, the benchmark doesn't describe real routing, and the report must say so.
+   - **Baselines.** Benchmark every existing offload mode at the same total HBM as one offload
+     budget, at one sequence and at least two larger batch sizes, not only the plain CPU-offload
+     flag. In llama.cpp that is `--cpu-moe`, `--n-cpu-moe N` tuned to the same HBM, and
+     `--cpu-moe --moe-cache-mib` with the same budget. An expert cache can tie static placement
+     at some batch sizes (it did at 8 sequences), and the user needs to know that.

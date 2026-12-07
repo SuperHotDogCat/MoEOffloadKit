@@ -44,8 +44,9 @@ each input through an existing option, config field or mechanism when one alread
 same thing (for example, an existing CPU-offload option gaining a count-based mode, or an
 existing memory-budget option), and add a new option only for what nothing existing can
 express. Every new option is surface that users must learn and maintainers must keep, and a
-parallel option family next to an existing offload feature confuses both. The names below are
-the fallback spelling when a new option is needed:
+parallel option family next to an existing offload feature confuses both. Go option by option
+(Ground rule 6; e.g. llama.cpp's `--moe-cache-mib` can be the budget, and a backend option is
+not added when only `numa` is built). The names below are the fallback spelling:
 
 | Input (fallback option name; adapt to the target's conventions) | Meaning |
 |---|---|
@@ -102,6 +103,7 @@ by number.
    teardown, every call checked with a message naming the call, arguments and error.
 6. **Reuse before adding** options, mechanisms and infrastructure.
 7. **Support multiple GPUs where feasible**, or fail at startup for unsupported modes.
+8. **Measure with real counts and against every existing offload mode.**
 
 ## Execution modes: who runs commands on the GH200
 
@@ -204,7 +206,8 @@ Goal: find the exact place where expert weights become device memory. Find and w
    (`--cpu-offload-gb`, `-ot`, `--n-cpu-moe`, `device_map`, ...) and pinned/host allocation
    paths, classify the target as archetype A, B or C with `references/repo-archetypes.md`, and
    note what each existing feature could be reused for: its option, config plumbing,
-   allocator, loader hook. Don't break them.
+   allocator, loader hook. Don't break them. List **every** existing budget, CPU-offload,
+   expert-cache and loading option (and any the user named) with its meaning and default.
 8. **Features that interact with memory or placement, and their defaults** (Ground rule 4).
    List features such as automatic memory fitting (llama.cpp `--fit`), KV-cache sizing from
    free memory, CUDA graphs, memory pools or caching allocators, sleep/offload modes, weight
@@ -216,6 +219,8 @@ Goal: find the exact place where expert weights become device memory. Find and w
 10. **Error, logging and test conventions** (Ground rules 5 and 6): the target's error-check
     macros (`CUDA_CHECK`, `GGML_ASSERT`, `C10_CUDA_CHECK`, `TORCH_CHECK`, ...), logger, and
     test framework, which the implementation reuses.
+11. **Existing routing instrumentation** (e.g. llama.cpp's `LLAMA_MOE_CACHE_TRACE`, router
+    logging, EP load statistics): it can produce real count files (Ground rule 8).
 
 Record all of this in the plan file with `path:line` references.
 
@@ -239,7 +244,8 @@ Then decide:
 - **CLI/config options**: for each input in "What the modified software must accept", say
   whether it reuses an existing option or field (and how its meaning extends) or needs a new
   one, and why reuse was not possible. Give the exact names, types, defaults and help text, and
-  say where each is parsed and how it reaches the MoE layers, including worker processes.
+  say where each is parsed and how it reaches the MoE layers, including worker processes. Add
+  the reuse table from Ground rule 6 (a row per Phase 2, item 7 option) and the new-option count.
 - **Feature compatibility table**: for each feature from Phase 2, item 8: compatible as is,
   adapted (how), or incompatible (what happens and the message the user sees). With only the
   offload options added to an otherwise default launch, the software must start and run;
@@ -391,9 +397,10 @@ Then decide:
   reproducible: `moe_offload/gh200/{build,unit_test,e2e_check,bench}.sh`. They launch the
   modified software with the new options, e.g. `--moe-offload-counts`.
 
-For end-to-end checks you need a count file for the real model. Ask the user for one. If none is
-available yet, generate a synthetic one with the right layer and expert ids, mark it clearly as
-synthetic (file name and plan), and use it only for functional testing.
+For end-to-end checks you need a count file for the real model. Ask the user for one. If they
+have none, collect real counts with the target's instrumentation (Ground rule 8). Only if
+neither is possible, generate a synthetic file with the right layer and expert ids, mark it
+clearly as synthetic (file name and plan), and use it only for functional testing.
 
 ### Phase 5 — Verify [GH200]
 
@@ -453,14 +460,15 @@ or by the user's pasted output in `--interactive` mode. Verify in this order:
    on its own GPU's NUMA node.
 8. **Performance**: measure tokens/s (prefill and decode, at a couple of batch sizes) and peak
    HBM for the baseline (everything on the GPU, if it fits), for offload at two or three
-   budgets, and for the target's existing CPU offload if there is one. Put the table in the plan
-   file next to each budget's weighted GPU hit rate.
+   budgets, and for **every existing offload mode at the same total HBM**, caches included
+   (Ground rule 8). Put the table in the plan file next to each budget's GPU hit rate on the
+   held-out counts.
 
 ### Phase 6 — Report
 
 Finish with a concise summary to the user covering:
 
-- what changed, by file, and which existing options and mechanisms were reused
+- what changed, by file, the option reuse table and the number of new options
 - **the new or extended options with an example launch command**
 - **every change to default behavior and every feature that is now incompatible with
   offload**, with the reason, put first if there is any
