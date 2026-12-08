@@ -24,6 +24,15 @@ fi
 echo
 echo "CoherentGPUMemoryMode (numa = HBM onlined as a NUMA node; driver/CDMM = not):"
 grep -i coherent /proc/driver/nvidia/params 2>/dev/null || echo "  (not reported)"
+echo
+echo "nvidia_uvm parameters (ATS mode, SAM migration, access counters; see backends.md section 3, 'UVM blocks'):"
+for p in uvm_ats_mode uvm_disable_sam_migration uvm_perf_access_counter_migration_enable; do
+  f=/sys/module/nvidia_uvm/parameters/$p
+  if [ -r "$f" ]; then echo "  $p=$(cat "$f")"; else echo "  $p: (not readable)"; fi
+done
+[ -r /proc/sys/kernel/numa_balancing ] && echo "numa_balancing=$(cat /proc/sys/kernel/numa_balancing)"
+echo "Zones per node (an HBM node that is all Movable is normal in NUMA mode):"
+grep -E '^Node [0-9]+, zone' /proc/zoneinfo 2>/dev/null | sort -u | head -n 20
 
 section "CUDA toolkit"
 if have nvcc; then nvcc --version | tail -n 2; else echo "nvcc not found"; fi
@@ -122,3 +131,5 @@ echo "- GH200 expected: aarch64, 'Addressing Mode: ATS', pageableMemoryAccess=1,
 echo "- egm backend needs CU_MEM_LOCATION_TYPE_HOST_NUMA in cuda.h and a valid hostNumaId."
 echo "- numa backend with GPU-side mbind needs CoherentGPUMemoryMode=numa and an HBM-sized CPU-less node;"
 echo "  in CDMM (the default from driver R615 / CUDA 13.4) the GPU node shows 0 MB and mbind cannot place pages in HBM."
+echo "- uvm_ats_mode=1 with uvm_disable_sam_migration=N: UVM consolidates 2 MiB blocks that mix HBM and Grace pages"
+echo "  when kernels read them, so the numa backend must place on 2 MiB boundaries, not pages (backends.md section 3)."

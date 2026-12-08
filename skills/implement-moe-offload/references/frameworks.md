@@ -20,7 +20,8 @@ in `MOE_OFFLOAD_PLAN.md`. The archetype letters refer to `repo-archetypes.md`.
 - **Reallocation after load (Ground rule 3).** `process_weights_after_loading` converts weights
   to the selected kernel's format and installs new tensors via `replace_parameter`. This happens
   **even for unquantized weights** on several backends (AITER shuffle, FlashInfer CuteDSL / TRTLLM
-  block layouts, padding on ROCm); only the plain Triton path keeps the loaded tensors. The
+  block layouts, padding on ROCm); only the plain Triton path keeps the loaded tensors
+  untouched. Whether the *storage* survives depends on `replace_parameter` (next bullets). The
   kernel backend is chosen by the oracles in `fused_moe/oracle/` and by `--moe-backend`.
 - **Humming** (https://github.com/vllm-project/humming): a JIT-compiled CUDA GEMM library for
   quantized dense and MoE GEMMs (package `humming-kernels`). vLLM uses it as an MoE backend
@@ -32,8 +33,12 @@ in `MOE_OFFLOAD_PLAN.md`. The archetype letters refer to `repo-archetypes.md`.
   the layer parameters with newly allocated tensors, so the placement is lost unless hooked.
 - **Existing offload (archetype A for the UVA backend only).** `--offload-backend auto|uva|prefetch`
   (`vllm/config/offload.py`):
-  - `uva`: `--cpu-offload-gb` and `--cpu-offload-params` (select parameters by name segment,
-    e.g. `experts.w2_weight`). `vllm/model_executor/offloader/uva.py` copies parameters to pinned
+  - `uva`: `--cpu-offload-gb` and `--cpu-offload-params`. The params option selects parameters
+    by consecutive full name segments of the **real module path**. For MoE experts that path is
+    `model.layers.N.mlp.experts.routed_experts.w2_weight`, so `experts.w2_weight` matches
+    nothing; use `routed_experts.w2_weight`. In one run, a whole-tensor baseline with the short
+    filter silently offloaded nothing: check the log of every baseline.
+    `vllm/model_executor/offloader/uva.py` copies parameters to pinned
     CPU memory and replaces `p.data` with a GPU view of it (`_vllm_is_uva_offloaded = True`), so
     GPU kernels read host memory in place. `make_layers` (`models/utils.py`) calls
     `get_offloader().wrap_modules(...)` per decoder layer.
@@ -44,13 +49,57 @@ in `MOE_OFFLOAD_PLAN.md`. The archetype letters refer to `repo-archetypes.md`.
     placement"), and `fused_moe/fused_moe.py::_weights_host_resident` reads
     `_vllm_is_uva_offloaded` to change the Triton expert-assignment strategy for host-resident
     weights. A mixed-placement tensor should set or extend these rather than bypass them.
+    Caveat: `device_loading_context` decides "replaced" from the marker on the `Parameter`, but
+    `replace_parameter` keeps the `Parameter` object and only rebinds `.data`. The marker survives
+    and the re-offload does not run, so a grown, repacked tensor can silently stay in HBM. Hook
+    `replace_parameter` itself, or re-place by checking the storage.
+  - Two working integrations exist, both verified on GH200:
+    1. A count mode inside `UVAOffloader`: `--cpu-offload-moe-counts`, with the budget from
+       `--cpu-offload-gb`. `place` runs from `wrap_modules`, and `finalize` from `post_init`.
+       It is pure Python and touches no core file.
+    2. A separate `--moe-offload-*` family: a hook after `RoutedExperts` `create_weights`, a
+       context manager around each `process_weights_after_loading`, and a native C++ allocator.
+
+    Option 1 needs fewer options and no build.
+- **Keeping placement through `process_weights_after_loading`.** `replace_parameter`
+  (`model_executor/utils.py`) copies the result into the existing storage when it fits, which
+  keeps the placement. That covers BF16 and FP8 block on Triton, and FlashInfer CuTe-DSL
+  interleaving. It rebinds `.data` when the result is larger (Humming padding) or for online
+  quantization (meta device). Hooks that worked:
+  - In the rebind branch, give the new tensor a placed copy with the same per-expert mask
+    (`place_like`). Reject results that are not expert-major with the same number of experts.
+  - After all processing, re-bind ranges whose slab size changed through a same-size in-place
+    repack.
+  - Then fail loading if any kernel weight is no longer in placed memory. Alternatively, compare
+    `torch.accelerator.memory_allocated()` before and after each `process_weights_after_loading`:
+    growth beyond max(64 MiB, 25 % of the layer's placed bytes) means the kernel kept a hidden
+    GPU copy.
+- **Per-format notes (SM90, verified end to end on GH200):**
+
+  | Format (example model) | Default MoE kernel | What offload needs |
+  |---|---|---|
+  | BF16 (Qwen3-30B-A3B) | FlashInfer CuTe-DSL or Triton, depending on version | Nothing extra; CuTe-DSL reads ATS memory without registration, Triton needs `cudaHostRegister` |
+  | FP8 block (Qwen3-30B-A3B-FP8, Qwen3.5-122B-A10B-FP8) | Triton, because DeepGEMM often does not build against NGC torch | `cudaHostRegister`. Block scales are smaller than a page and stay in HBM. `--moe-backend flashinfer_cutlass` is slower (bs1 180 vs 267 tok/s) and numerically different, so it is no workaround. FP8 `w2` slabs (1.5 MiB for 30B) are below the 2 MiB UVM block |
+  | GPTQ/AWQ int4 (Qwen3-30B-A3B-GPTQ-Int4) | Humming WNA16, ahead of Marlin | Re-place the padded results (`replace_parameter` rebinds). **Humming MoE is nondeterministic**: two runs with offload off gave perplexity 5.146413 and 5.149918, so compare greedy text and run `off` twice before blaming offload |
+  | MXFP4 (gpt-oss-20b) | triton_kernels `matmul_ogs` | The weights are not `nn.Parameter`s: they live in triton_kernels `Tensor` objects (`obj.storage.data`) in the swizzled Hopper value layout. That layout is still dense and expert-major (a transposed view, e.g. w13 `(32, 5760, 1440)` with strides `(8294400, 1, 5760)`), so the generic placement applies. Find every layer attribute with `.storage.data` whose first dim is E, place it, check it with `torch.equal`, and swap it in. numa only (egm gave garbage). The container's `triton_kernels` may be incompatible with vLLM's vendored copy (a `hopper_value` / `_swizzle_mxfp4` layout assertion even with offload off), so alias the vendored copy. Count capture needs `--moe-backend triton_unfused` |
+
+  Hybrid attention + Mamba MoE models (Qwen3.5) need `max_num_seqs` within the Mamba cache
+  block count (one block per sequence) and `language_model_only` for text-only runs.
+  Fused shared-expert slots (global id ≥ number of logical experts) are used by every token, so
+  keep them in HBM.
 - **Expert parallel and EPLB** (`--enable-eplb`, `vllm/distributed/eplb/`) remap expert ids, and
   EPLB also moves expert weights between physical slots at runtime
   (`rebalance_execute.py::rearrange_expert_weights_inplace`), so a per-slot placement goes stale
   after a rebalance. Decide in the design whether EPLB is unsupported with offload, or the
   placement follows the moved experts.
 - **Count data.** `--enable-return-routed-experts` (`fused_moe/routed_experts_capturer.py`)
-  captures routing decisions and can be a source for a count file.
+  captures routing decisions and can be a source for a count file. Its layer ids are
+  transformer block indices and its expert ids are global, which is a good count-file
+  convention.
+  - Drop ids ≥ the number of logical experts (fused shared experts).
+  - For a model that does not fit in HBM, collect counts with the existing whole-tensor
+    offload on.
+  - Monolithic MoE kernels may not support capture (gpt-oss needs `triton_unfused`).
 - **Options** are dataclass fields in `vllm/config/*.py` exposed through
   `vllm/engine/arg_utils.py`.
 

@@ -32,6 +32,11 @@ step in the phases below.
    each hook is work and risk, and the user may need only one format. A method that is not
    supported must fail loudly (or log clearly and disable offload) when combined with offload,
    never silently put everything back in HBM.
+   Kernels also differ in what memory they accept. Triton validates every pointer with the
+   driver and rejects unregistered mmap memory, while CuTe-DSL, CUTLASS and cuBLAS read it as is.
+   Some kernel packages keep weights outside the framework's parameters (triton_kernels
+   `Tensor.storage.data` for MXFP4). So the per-method list needs one more column: which kernel
+   runs on SM90 by default, and what it requires of the memory (`references/frameworks.md`).
 4. **Default settings keep working.** Some features become unusable or incompatible with
    offload. When the conflict is real, the user's goal decides, so **list the conflicts and ask
    the user** which way to go. But the default configuration must keep working: a user who adds
@@ -54,6 +59,11 @@ step in the phases below.
    CUDA driver API docs for each call's error cases, and handle or report each one rather than
    a generic "failed". Assert the invariants (alignment, coverage, no overlap, expected byte
    totals) where they are established.
+   Order the release after the GPU work. The GPU reads the memory asynchronously, so the one
+   release path must wait for queued kernels before unmapping, and must defer while a CUDA graph
+   is captured. One implementation crashed with an illegal memory access in its leak test until
+   it did. A silent misplacement also counts as an error: check page residency at load and
+   offer the same check after serving.
 6. **Reuse before adding.** Prefer existing options, config fields, allocators, loaders,
    logging, error macros and test infrastructure over new ones. Add a new option or mechanism
    only when nothing existing fits, and record in the design why reuse was not possible.
@@ -89,8 +99,20 @@ step in the phases below.
    - **Why.** In one run, real counts decoded 17-26% faster than synthetic counts at the same
      budget, which is more than any design difference between implementations. With synthetic
      counts, the benchmark doesn't describe real routing, and the report must say so.
+   - **Same domain.** Real counts only help on the workload they describe. In a vLLM run:
+     - at 50 % of experts in HBM, counts from half of a corpus gave a 0.906 hit rate on the
+       held-out half, and decode was +86 % / +118 % over whole-tensor offload at batch 1 / 32;
+     - the same counts gave 0.497 on four generic prompts, no better than random, and decode
+       speed fell to the whole-tensor level.
+
+     Time on held-out prompts from the same domain as the counts, and report their hit rate
+     next to the speed.
    - **Baselines.** Benchmark every existing offload mode at the same total HBM as one offload
      budget, at one sequence and at least two larger batch sizes, not only the plain CPU-offload
      flag. In llama.cpp that is `--cpu-moe`, `--n-cpu-moe N` tuned to the same HBM, and
      `--cpu-moe --moe-cache-mib` with the same budget. An expert cache can tie static placement
-     at some batch sizes (it did at 8 sequences), and the user needs to know that.
+     at some batch sizes (it did at 8 sequences), and the user needs to know that. Check each
+     baseline's log to confirm it really offloaded: in vLLM, a `--cpu-offload-params` filter
+     that did not match the real parameter path offloaded nothing, without any error.
+   - **Equal effective budgets.** When rounding to the placement unit keeps more in HBM than
+     requested, compare at equal effective HBM, or report the difference and the KV-cache sizes.
