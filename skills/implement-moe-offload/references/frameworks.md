@@ -81,7 +81,7 @@ in `MOE_OFFLOAD_PLAN.md`. The archetype letters refer to `repo-archetypes.md`.
   | BF16 (Qwen3-30B-A3B) | FlashInfer CuTe-DSL or Triton, depending on version | Nothing extra; CuTe-DSL reads ATS memory without registration, Triton needs `cudaHostRegister` |
   | FP8 block (Qwen3-30B-A3B-FP8, Qwen3.5-122B-A10B-FP8) | Triton, because DeepGEMM often does not build against NGC torch | `cudaHostRegister`. Block scales are smaller than a page and stay in HBM. `--moe-backend flashinfer_cutlass` is slower (bs1 180 vs 267 tok/s) and numerically different, so it is no workaround. |
   | GPTQ/AWQ int4 (Qwen3-30B-A3B-GPTQ-Int4) | Humming WNA16, ahead of Marlin | Re-place the padded results (`replace_parameter` rebinds). **Humming MoE is nondeterministic**: two runs with offload off gave perplexity 5.146413 and 5.149918, so compare greedy text and run `off` twice before blaming offload |
-  | MXFP4 (gpt-oss-20b) | triton_kernels `matmul_ogs` | The weights are not `nn.Parameter`s: they live in triton_kernels `Tensor` objects (`obj.storage.data`) in the swizzled Hopper value layout. That layout is still dense and expert-major (a transposed view, e.g. w13 `(32, 5760, 1440)` with strides `(8294400, 1, 5760)`), so the generic placement applies. Find every layer attribute with `.storage.data` whose first dim is E, place it, check it with `torch.equal`, and swap it in. numa only (egm gave garbage). The `triton_kernels` package must match the vLLM commit (below). Count capture needs `--moe-backend triton_unfused` |
+  | MXFP4 (gpt-oss-20b) | triton_kernels `matmul_ogs` | Check first whether the target already routes the swizzled tensors through its replace path: recent vLLM (`store_params_in_triton`) installs them with `replace_parameter` and makes the triton_kernels tensors share the parameter storage, so a `replace_parameter` hook covers MXFP4 with no format-specific code (verified: identical output, placement equal to the oracle). Otherwise: the weights are not `nn.Parameter`s: they live in triton_kernels `Tensor` objects (`obj.storage.data`) in the swizzled Hopper value layout. That layout is still dense and expert-major (a transposed view, e.g. w13 `(32, 5760, 1440)` with strides `(8294400, 1, 5760)`), so the generic placement applies. Find every layer attribute with `.storage.data` whose first dim is E, place it, check it with `torch.equal`, and swap it in. numa only (egm gave garbage). The `triton_kernels` package must match the vLLM commit (below). Count capture needs `--moe-backend triton_unfused` |
 
   Hybrid attention + Mamba MoE models (Qwen3.5) need `max_num_seqs` within the Mamba cache
   block count (one block per sequence) and `language_model_only` for text-only runs.
@@ -108,10 +108,14 @@ in `MOE_OFFLOAD_PLAN.md`. The archetype letters refer to `repo-archetypes.md`.
        `sys.modules["triton_kernels"] = vllm.third_party.triton_kernels`.
 
     Check each candidate with a small `_swizzle_mxfp4` on random `(E, N, K/2)` /
-    `(E, N, K/32)` uint8 tensors on the GPU before loading the model. The vendored alias made
-    gpt-oss work end to end with offload. Whether a pip-installed tag alone does is
-    unverified.
+    `(E, N, K/32)` uint8 tensors on the GPU before loading the model. Both routes ran gpt-oss
+    end to end with offload: the vendored alias in one implementation, and tag `v3.6.0` (with
+    the container's triton 3.8.0) in another.
   - Report the chosen package in the plan and results, since it changes which kernels run.
+- **Whole-tensor UVA offload is a no-op for MXFP4 at some vLLM commits.** It logs "Total CPU
+  offloaded" at construction, but the MXFP4 swizzle rebinds the parameters to new GPU tensors,
+  and `device_loading_context` does not re-offload them. Model memory and speed equal `off`.
+  Check "Model loading took ... GiB" and the Grace-node pages before using it as a baseline.
 - **Expert parallel and EPLB** (`--enable-eplb`, `vllm/distributed/eplb/`) remap expert ids, and
   EPLB also moves expert weights between physical slots at runtime
   (`rebalance_execute.py::rearrange_expert_weights_inplace`), so a per-slot placement goes stale
