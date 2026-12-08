@@ -65,6 +65,17 @@ if torch.cuda.is_available():
         p = torch.cuda.get_device_properties(i)
         print(f"  [{i}] {p.name} {p.total_memory/2**30:.1f} GiB cc={p.major}.{p.minor}")
 EOF
+  # Kernel packages whose version must match the target (e.g. vLLM MXFP4 needs a matching
+  # triton_kernels; see references/frameworks.md).
+  python3 - <<'EOF' 2>/dev/null || echo "triton not importable"
+import triton
+print("triton", triton.__version__)
+try:
+    import triton_kernels
+    print("triton_kernels", triton_kernels.__file__)
+except ImportError:
+    print("triton_kernels: not installed in site-packages")
+EOF
 fi
 
 section "Device attributes via CUDA runtime (optional, needs nvcc)"

@@ -81,12 +81,37 @@ in `MOE_OFFLOAD_PLAN.md`. The archetype letters refer to `repo-archetypes.md`.
   | BF16 (Qwen3-30B-A3B) | FlashInfer CuTe-DSL or Triton, depending on version | Nothing extra; CuTe-DSL reads ATS memory without registration, Triton needs `cudaHostRegister` |
   | FP8 block (Qwen3-30B-A3B-FP8, Qwen3.5-122B-A10B-FP8) | Triton, because DeepGEMM often does not build against NGC torch | `cudaHostRegister`. Block scales are smaller than a page and stay in HBM. `--moe-backend flashinfer_cutlass` is slower (bs1 180 vs 267 tok/s) and numerically different, so it is no workaround. |
   | GPTQ/AWQ int4 (Qwen3-30B-A3B-GPTQ-Int4) | Humming WNA16, ahead of Marlin | Re-place the padded results (`replace_parameter` rebinds). **Humming MoE is nondeterministic**: two runs with offload off gave perplexity 5.146413 and 5.149918, so compare greedy text and run `off` twice before blaming offload |
-  | MXFP4 (gpt-oss-20b) | triton_kernels `matmul_ogs` | The weights are not `nn.Parameter`s: they live in triton_kernels `Tensor` objects (`obj.storage.data`) in the swizzled Hopper value layout. That layout is still dense and expert-major (a transposed view, e.g. w13 `(32, 5760, 1440)` with strides `(8294400, 1, 5760)`), so the generic placement applies. Find every layer attribute with `.storage.data` whose first dim is E, place it, check it with `torch.equal`, and swap it in. numa only (egm gave garbage). The container's `triton_kernels` may be incompatible with vLLM's vendored copy (a `hopper_value` / `_swizzle_mxfp4` layout assertion even with offload off), so alias the vendored copy. Count capture needs `--moe-backend triton_unfused` |
+  | MXFP4 (gpt-oss-20b) | triton_kernels `matmul_ogs` | The weights are not `nn.Parameter`s: they live in triton_kernels `Tensor` objects (`obj.storage.data`) in the swizzled Hopper value layout. That layout is still dense and expert-major (a transposed view, e.g. w13 `(32, 5760, 1440)` with strides `(8294400, 1, 5760)`), so the generic placement applies. Find every layer attribute with `.storage.data` whose first dim is E, place it, check it with `torch.equal`, and swap it in. numa only (egm gave garbage). The `triton_kernels` package must match the vLLM commit (below). Count capture needs `--moe-backend triton_unfused` |
 
   Hybrid attention + Mamba MoE models (Qwen3.5) need `max_num_seqs` within the Mamba cache
   block count (one block per sequence) and `language_model_only` for text-only runs.
   Fused shared-expert slots (global id ≥ number of logical experts) are used by every token, so
   keep them in HBM.
+- **`triton_kernels` version (MXFP4 / gpt-oss).** vLLM loads `triton_kernels` from
+  site-packages when it is installed, and falls back to its vendored copy
+  (`vllm/third_party/triton_kernels`) only when it is not. Base images (NGC PyTorch containers)
+  can ship a newer `triton_kernels` whose API this vLLM does not speak. gpt-oss then fails
+  **with offload off**, in weight processing: `_swizzle_mxfp4` →
+  `make_default_matmul_mxfp4_w_layout` → `HopperMXValueLayout` asserts
+  `mx_axis in [-1, -2]` (vLLM passes `1`). It is not a missing `matmul_ogs`.
+  - **Diagnose.** vLLM's CUDA path expects the `(layout_class, kwargs)` API of triton v3.5.1 /
+    v3.6.0, where `make_default_matmul_mxfp4_w_layout` returns
+    `HopperMXValueLayout, {"mx_axis": ...}`. Newer versions return a layout instance.
+    `vllm.utils.import_utils.get_triton_kernels_version()` reports which API generation vLLM
+    detected ("3.5.1", "3.6" or "3.8"). Print the loaded `triton_kernels.__file__` and
+    `triton.__version__` in the environment check.
+  - **Fix without touching the base image.** Try matching tags first, then the vendored copy:
+    1. `pip install --no-deps --target tk/<tag>
+       "triton_kernels@git+https://github.com/triton-lang/triton.git@<tag>#subdirectory=python/triton_kernels"`
+       for `<tag>` = `v3.6.0`, then `v3.8.0`, and put `tk/<tag>` first on `PYTHONPATH`.
+    2. Otherwise alias the vendored copy before vLLM is imported:
+       `sys.modules["triton_kernels"] = vllm.third_party.triton_kernels`.
+
+    Check each candidate with a small `_swizzle_mxfp4` on random `(E, N, K/2)` /
+    `(E, N, K/32)` uint8 tensors on the GPU before loading the model. The vendored alias made
+    gpt-oss work end to end with offload. Whether a pip-installed tag alone does is
+    unverified.
+  - Report the chosen package in the plan and results, since it changes which kernels run.
 - **Expert parallel and EPLB** (`--enable-eplb`, `vllm/distributed/eplb/`) remap expert ids, and
   EPLB also moves expert weights between physical slots at runtime
   (`rebalance_execute.py::rearrange_expert_weights_inplace`), so a per-slot placement goes stale
