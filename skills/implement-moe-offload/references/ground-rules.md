@@ -32,6 +32,11 @@ step in the phases below.
    each hook is work and risk, and the user may need only one format. A method that is not
    supported must fail loudly (or log clearly and disable offload) when combined with offload,
    never silently put everything back in HBM.
+   **BF16, FP8 and MXFP4 are the required minimum**, whatever else the user picks. The work is
+   complete only when all three pass the end-to-end checks (SKILL.md, Phase 5, "Required
+   formats"). They take different paths: plain weights, small scales with a pointer-checking
+   Triton kernel, and packed weights swizzled into a separate kernel package. Each broke in a way
+   the others did not.
    Kernels also differ in what memory they accept. Triton validates every pointer with the
    driver and rejects unregistered mmap memory, while CuTe-DSL, CUTLASS and cuBLAS read it as is.
    Some kernel packages keep weights outside the framework's parameters (triton_kernels

@@ -99,7 +99,9 @@ by number.
    `references/repo-archetypes.md`); the archetype is a hint, not the decision.
 2. **Offload during model load**, at allocation time, and watch the load-time HBM peak.
 3. **Quantization methods may reallocate weights** (e.g. vLLM's Humming backend): list them and
-   ask the user which to support; unsupported ones fail loudly.
+   ask the user which to support beyond the required minimum; unsupported ones fail loudly.
+   **BF16, FP8 and MXFP4 are always required**: the work is not complete until all three pass
+   Phase 5 (see "Required formats" there).
 4. **Default settings keep working**: list feature conflicts and ask the user; default-on
    features must not need switching off, and any unavoidable default change is reported.
 5. **Make leaks and errors easy to detect**: one owner per allocation, byte counters checked at
@@ -250,8 +252,10 @@ Decide and write down the following. If the user is reachable, which is always t
 `--interactive` mode, **show the design and get confirmation before writing code**. The design
 must also carry these **questions for the user**, and the answers go into the plan file:
 
-- which quantization methods that reallocate weights (Phase 2, item 6) to support now, and what
-  the others do when combined with offload (fail at startup, or warn and disable offload);
+- which quantization methods that reallocate weights (Phase 2, item 6) to support now **in
+  addition to BF16, FP8 and MXFP4**, which are always in scope, and what the others do when
+  combined with offload (fail at startup, or warn and disable offload). Also ask which model
+  checkpoints to use for the three required formats;
 - each feature conflict found (Phase 2, item 8): what breaks, the options for resolving it, and
   your recommendation. Lead with any change to **default** behavior, since that one needs an
   explicit yes.
@@ -442,7 +446,29 @@ clearly as synthetic (file name and plan), and use it only for functional testin
 ### Phase 5 — Verify [GH200]
 
 Do not report success for anything that was not actually run and observed, by you in direct mode
-or by the user's pasted output in `--interactive` mode. Verify in this order:
+or by the user's pasted output in `--interactive` mode.
+
+**Required formats: the implementation is complete only after BF16, FP8 and MXFP4 have each
+passed items 2–4 end to end** (placement equal to the oracle, every placed page on its node
+after serving, output and perplexity equal to offload off). The three formats take different
+paths:
+- **BF16**: plain expert weights, often re-laid out by the default kernel.
+- **FP8** (block or per-tensor): small per-expert scales, and on SM90 often a Triton kernel,
+  which validates pointers.
+- **MXFP4** (e.g. gpt-oss): packed weights swizzled after load, often owned by a separate kernel
+  package (`triton_kernels`).
+
+Each exposed problems the others didn't.
+- Run all three in the **first** end-to-end round, so format-specific failures show up early.
+- A format that fails for reasons outside the offload (a broken kernel package, a missing
+  build) is still **not done**. Fix the environment and rerun (for example, a matching
+  `triton_kernels`, `references/frameworks.md`); don't drop the format.
+- If a format cannot be run at all (no checkpoint, the target has no kernel for it on this GPU),
+  report the work as **incomplete**, say which format and why, and ask the user. Never call it
+  finished.
+- Other formats (int4 GPTQ/AWQ, NVFP4, ...) are added per the Phase 3 answers.
+
+Verify in this order:
 
 1. **Build and unit-test** the helper alone. Allocate a mixed tensor from a small fake placement,
    write it from the CPU, read it in a GPU kernel and compare.
@@ -519,6 +545,9 @@ Finish with a concise summary to the user covering:
 - **every change to default behavior and every feature that is now incompatible with
   offload**, with the reason, put first if there is any
 - which quantization methods and parallel modes are supported, and which fail at startup
+- a row for each of **BF16, FP8 and MXFP4**: the model, the kernel used, PASS/FAIL for placement,
+  after-serving residency and output equality, and decode speed. If any of the three is missing
+  or failing, say first that the work is **incomplete**
 - the verification results with numbers
 - what is untested or still pending
 - recommended next steps

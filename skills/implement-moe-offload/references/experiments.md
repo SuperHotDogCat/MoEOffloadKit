@@ -36,7 +36,8 @@ Rules that follow:
    check every page after each one, not only once at the end.
 3. **Check per page, before and after every step**, and report the step at which a page moved,
    its offset and both nodes. Totals hide 1 % misplacements.
-4. **Run a quick e2e for every target format in the first e2e round** (BF16, FP8, int4, MXFP4...),
+4. **Run a quick e2e for every target format in the first e2e round** (at least BF16, FP8 and
+   MXFP4, which are required for completion; plus int4 etc. if in scope),
    even before tuning. Format-specific failures (pointer checks, repacks that reallocate, kernel
    packages broken in the container) appear only there, and each costs a round trip if found one
    format at a time.
