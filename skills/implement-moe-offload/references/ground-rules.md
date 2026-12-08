@@ -114,5 +114,5 @@ step in the phases below.
      at some batch sizes (it did at 8 sequences), and the user needs to know that. Check each
      baseline's log to confirm it really offloaded: in vLLM, a `--cpu-offload-params` filter
      that did not match the real parameter path offloaded nothing, without any error.
-   - **Equal effective budgets.** When rounding to the placement unit keeps more in HBM than
+   - **Equal effective budgets.** When rounding to the allocation granularity keeps more in HBM than
      requested, compare at equal effective HBM, or report the difference and the KV-cache sizes.

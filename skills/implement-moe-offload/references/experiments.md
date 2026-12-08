@@ -17,10 +17,10 @@ costs one round trip, and a "no" changes the design before any code is written. 
   pure-Python allocator with no native build.
 - **Pointer acceptance per kernel family.** Test Triton's launcher, TMA and CUTLASS on each
   memory kind (numa, numa + `cudaHostRegister`, egm) before choosing the backend.
-- **Bisecting an anomaly.** When pages moved, a probe checked residency after each step in turn:
-  CPU write, H2D, D2H, D2D, matmul, register, Triton read, idle, repeated 10 times. The Triton
-  read was the only mover. A second probe tried each candidate fix (`cuMemAdvise` variants), and
-  a third tested the alternative allocator. Each took one round trip and replaced guessing.
+- **Bisecting an anomaly.** When a check fails, a probe that checks residency (or the result)
+  after each step in turn (CPU write, H2D, D2H, D2D, matmul, register, kernel read, idle),
+  repeated several times, shows which step causes it. Then one probe per candidate fix. Each
+  takes one round trip and replaces guessing.
 
 **But a probe can only refute; it cannot confirm a design.** Every probe in these runs that
 "passed" and was then trusted alone missed something the end-to-end run found:
@@ -28,8 +28,6 @@ costs one round trip, and a "no" changes the design before any code is written. 
   missed that Grace reads were 4× slower. The implementation was built, then rejected after e2e.
 - Probes used matmul and `copy_`, not Triton. The Triton pointer check ("cpu tensor?") only
   appeared when the FP8 model ran e2e.
-- A short e2e generation found 0 misplaced pages with page-granular boundaries. Repeated Triton
-  reads in a probe moved pages 8–10 times out of 10.
 
 Rules that follow:
 1. **Use the real kernel family in the probe.** If the target runs Triton MoE kernels, read
@@ -51,8 +49,7 @@ Rules that follow:
 
 - **The load-time check is necessary, not sufficient.** Re-check every placed page **after
   serving**, at the end of the e2e script (`move_pages` over each range), and record
-  `misplaced / total pages` in the result. In one run, this check was what proved the 2 MiB
-  block fix: 0 of 1.77 M pages moved.
+  `misplaced / total pages` in the result.
 - Pinning status: `VmPin` in `/proc/<pid>/status`. On ATS, `cudaHostRegister` leaves it at 0.
 - Zone layout and free pages per zone: `/proc/zoneinfo`. Use them before blaming pinning or
   compaction for moved pages. In one run, the suspicion "pinning migrates pages out of
@@ -94,8 +91,8 @@ Rules that follow:
   in-sample oracle (counts of the timed prompts) gives the upper bound.
 - **Baselines at the same budget**, every one (Ground rule 8). Check in each baseline's log that
   it actually offloaded (the vLLM `--cpu-offload-params` path trap in `frameworks.md`).
-- **Report the effective budget.** With 2 MiB placement units, small experts offload less than
-  requested, which also changes the KV-cache size. Compare at equal *effective* HBM, or say that
+- **Report the effective budget.** With coarse placement units (egm's 2 MiB, or any rounding
+  the design adds), small experts offload less than requested, which also changes the KV-cache size. Compare at equal *effective* HBM, or say that
   the budgets differ.
 - **Models larger than HBM** are the real use case. Include at least one if the user has one;
   there, the baseline is the existing offload, not `off`.

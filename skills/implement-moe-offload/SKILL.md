@@ -80,12 +80,12 @@ can produce such a tensor. They differ in how placement is controlled and how re
 
 | Backend | Mechanism | Placement control | Notes |
 |---|---|---|---|
-| `numa` | `mmap` one range, then `mbind` sub-ranges to the CPU NUMA node or the GPU's NUMA node (only in the driver's NUMA mode; CDMM, the default from driver R615 / CUDA 13.4, gives no HBM to the OS, so GPU-side `mbind` is impossible there) | Kernel page policy | Pure host-side APIs; the GPU reaches the memory via ATS at about 360–370 GB/s from Grace. **This is the preferred backend.** `mbind` works per system page (often 64 KiB on Grace), but with UVM SAM migration on (the GH200 default) the **placement unit is the 2 MiB UVM block**: UVM moves the HBM pages of a block that also holds Grace pages when kernels read it, ignoring `mbind`. Boundaries between experts must be rounded explicitly to that unit. Triton kernels need `cudaHostRegister` on the range (it pins nothing on ATS). |
+| `numa` | `mmap` one range, then `mbind` sub-ranges to the CPU NUMA node or the GPU's NUMA node (only in the driver's NUMA mode; CDMM, the default from driver R615 / CUDA 13.4, gives no HBM to the OS, so GPU-side `mbind` is impossible there) | Kernel page policy | Pure host-side APIs; the GPU reaches the memory via ATS at about 360–370 GB/s from Grace. Fine-grained: works at the system page size (often 64 KiB on Grace, sometimes 4 KiB), so it can place almost any model per expert. **This is the preferred backend**: in practice few models' expert slabs fit EGM's 2 MiB granularity, and EGM reads are about 4× slower. `mbind` needs page-aligned ranges, so boundaries between experts must be rounded explicitly. Verify that the driver doesn't migrate pages. Triton kernels need `cudaHostRegister` on the range (it pins nothing on ATS). |
 | `egm` | `cuMemAddressReserve` one VA range; `cuMemCreate` per chunk with `CU_MEM_LOCATION_TYPE_DEVICE` or `CU_MEM_LOCATION_TYPE_HOST_NUMA`; then `cuMemMap` + `cuMemSetAccess` | Explicit and pinned; never migrates | Most deterministic, but slow and coarse, so it is the **fallback when `numa` is not viable** (CDMM driver mode, no ATS). GPU reads of `HOST_NUMA` memory measured about 90 GB/s, roughly 4× slower than numa. Chunk sizes and offsets must be multiples of the minimum allocation granularity (query it; 2 MiB in practice). The CUDA guide calls HOST_NUMA allocations on C2C platforms "EGM"; on bare-metal GH200 no special EGM mode or virtualization is needed. Many models' per-expert slabs are not 2 MiB multiples, so the experts cannot be placed one by one without padding or grouping. triton_kernels (MXFP4) gave wrong results on it. |
 | `uvm` | `cudaMallocManaged` one range; `cudaMemAdvise(SetPreferredLocation)` per sub-range to the GPU or host NUMA, plus `SetAccessedBy(gpu)` | Advisory | Easiest to write. Must prefetch and verify placement, because migration is possible. |
 
 Read `references/backends.md` before designing. It has the exact API sequences, granularity
-rules (including the 2 MiB UVM block), `cudaHostRegister`, release ordering, pitfalls, and how
+rules, `cudaHostRegister`, release ordering, pitfalls, and how
 to wrap the result as a framework tensor. For PyTorch, use **DLPack (`torch.from_dlpack` of a
 `kDLCUDA` capsule), not `torch::from_blob`**, which rejects pageable memory because it queries
 the pointer.
@@ -172,7 +172,8 @@ driver/CUDA versions, NUMA topology, the GPU's addressing mode (ATS/HMM), the ho
 GPU, the driver's coherent memory mode (`NUMA` or CDMM), and whether HBM shows up as a NUMA
 node. It also reports the `nvidia_uvm` parameters (`uvm_ats_mode`, `uvm_disable_sam_migration`,
 access-counter migration), `numa_balancing` and the zones per node. These facts decide which
-backends are possible, and the UVM parameters decide the numa placement unit. Since driver R615 /
+backends are possible; record the UVM parameters too, since page migration depends on them.
+Since driver R615 /
 CUDA 13.4 the default is CDMM, where HBM is not a NUMA node (NUMA mode needs
 `options nvidia NVreg_CoherentGPUMemoryMode=numa`); do not assume either mode.
 
@@ -288,10 +289,10 @@ Then decide:
   `>= E`, negative counts, or a layer-numbering mismatch. The file's ids use the convention
   recorded in Phase 2, item 2. Write that convention into the option's help text. A typo must
   never silently fall back to putting everything on the GPU.
-- **Backend(s)**: **prefer `numa`**. Its Grace-side reads are about 4× faster than egm's, and
-  it can place every model: at page granularity when UVM SAM migration is off, and at the 2 MiB
-  UVM block when it is on (the GH200 default), where blocks shared by a GPU and a CPU expert
-  follow the rounding rule. `egm` maps 2 MiB chunks and can place experts one by one only when
+- **Backend(s)**: **prefer `numa`**. It places at page granularity (64 KiB or 4 KiB), so it can
+  place almost every model per expert, with the effective placement within a page of the
+  requested one, and its Grace-side reads are about 4× faster than egm's. `egm` maps 2 MiB
+  chunks and can place experts one by one only when
   every per-expert slab is a multiple of its granularity, which few models satisfy: quantized or
   packed formats (MXFP4, GPTQ/AWQ packing, block-FP8 scales), unusual hidden/intermediate sizes
   and TP-sharded slabs usually fail it. Decide in this order:
@@ -330,15 +331,10 @@ Then decide:
      mappings per tensor, but the router's output ids **must** be remapped consistently. That
      touches the routing code and is a correctness risk.
 
-  Default to option 1 unless granularity forces otherwise. With a 2 MiB placement unit (egm,
-  or numa under SAM migration) and experts smaller than 2 MiB, option 1 keeps every shared
-  block in HBM (`gpu-up`) and can offload far less than requested: 2.03 of 6 GiB for a GPTQ
-  int4 model in one run. Then consider option 2, if the target already has an expert
-  indirection (e.g. vLLM's `expert_map` for expert parallelism) that can do the remapping
-  without touching the router.
-- **Granularity**: compare the per-expert slab size of each tensor with the placement unit:
-  2 MiB for egm; for numa, the page size, or 2 MiB when UVM SAM migration is on. If a slab is not
-  a multiple, choose between padding the expert stride (only if the kernel honors strides) and
+  Default to option 1 unless granularity forces otherwise.
+- **Granularity**: compare the per-expert slab size of each tensor with 2 MiB (egm) or the page
+  size (numa/uvm). If a slab is not a multiple, choose between padding the expert stride (only
+  if the kernel honors strides) and
   rounding placement to groups, which changes the effective placement. Then log the effective
   placement rather than the requested one.
 - **`mbind` page alignment (numa backend): decide the rounding direction explicitly.** `mbind`
@@ -360,10 +356,7 @@ Then decide:
   fix it as a named constant if you don't add the option, but never leave it implicit. A run
   shorter than a page can collapse to zero length after rounding. In that case, skip its `mbind`
   and report that expert's bytes under the neighbouring placement. The exact algorithm is in
-  `references/backends.md`, section 3. Run the same algorithm with the **placement unit** in
-  place of the page size: with UVM SAM migration on, `unit = max(page, 2 MiB)` and the mapping
-  base must be 2 MiB aligned. Otherwise UVM consolidates mixed blocks and moves hot-expert
-  pages to Grace during serving (`references/backends.md`, "UVM blocks").
+  `references/backends.md`, section 3.
 - **Multi-GPU** (Ground rule 7): support every parallel mode the target offers where feasible.
   Each rank offloads its own experts to its own GPU's nearest CPU NUMA node (from Phase 1, not
   assumed to be node 0). Global expert ids in the count file map to local ids under TP/EP, and
@@ -468,9 +461,9 @@ or by the user's pasted output in `--interactive` mode. Verify in this order:
        [--policy global|per-layer] -o expected_placement.json
    ```
    Compare per layer, allowing for documented granularity rounding. For `numa` tensors, pass
-   `--granularity` with the placement unit: `$(getconf PAGESIZE)`, or 2 MiB (the default) when
-   UVM SAM migration is on. The only expected differences are the boundary units that the
-   rounding rule moved.
+   `--granularity $(getconf PAGESIZE)` so the alignment warning reflects the page size rather
+   than 2 MiB. The only expected differences are the boundary pages that the rounding rule
+   moved.
 3. **Placement is real.** Query the location of each chunk:
    `cuMemRetainAllocationHandle` + `cuMemGetAllocationPropertiesFromHandle` (then `cuMemRelease`)
    for egm; `move_pages(…, NULL, status)`, `/proc/<pid>/numa_maps` or `numastat -p <pid>` for
@@ -480,9 +473,7 @@ or by the user's pasted output in `--interactive` mode. Verify in this order:
    with CUDA 13.4+, `cudaMemGetLocationInfo` reports actual residency). Check that HBM usage
    dropped by the expected offloaded GiB: `nvidia-smi` for egm/uvm, and the HBM NUMA node in
    `numastat` for numa. Re-check **after** the e2e run has served its prompts, not only after a
-   short warm-up, because migrations only show up after repeated access. In one run, short
-   generations showed 0 misplaced pages, while repeated kernel reads of the same layout moved
-   pages 8–10 times out of 10.
+   short warm-up, because migrations only show up after repeated access.
 
    Totals are not enough. `numa_maps`, `numastat` and `nvidia-smi` give per-node sums, which can
    hide a misplacement of about 1% (in one run, a single transparent huge page kept 131 MiB of

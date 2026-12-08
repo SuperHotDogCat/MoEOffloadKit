@@ -25,8 +25,7 @@ because several CUDA memory APIs changed signature in CUDA 13. Check every retur
 ```
 slab_bytes  = prod(shape[1:]) * itemsize        # one expert
 total_bytes = E * slab_bytes
-gran        = placement unit (egm: query, usually 2 MiB; numa: page size, often 64 KiB on Grace,
-              or max(page, 2 MiB) when UVM SAM migration is on: section 3, "UVM blocks")
+gran        = allocation granularity (egm: query, usually 2 MiB; numa: page size, often 64 KiB on Grace)
 ```
 
 - If `slab_bytes % gran == 0`, each expert can be placed on its own.
@@ -35,23 +34,19 @@ gran        = placement unit (egm: query, usually 2 MiB; numa: page size, often 
     placement.
   - Pad the expert stride up to `gran`, but only if the kernel takes an expert stride argument.
     Triton fused_moe usually does; check the kernel.
-  - For numa/uvm, splitting at the nearest boundary of the placement unit is usually acceptable.
-    One expert may then straddle two placements. Which side gets the straddling unit must be
-    chosen explicitly (section 3).
-  - **The numa placement unit is not always the page.** With ATS and UVM SAM migration enabled
-    (GH200 defaults: `uvm_ats_mode=1`, `uvm_disable_sam_migration=N`), the UVM driver manages
-    pageable memory in 2 MiB blocks and moves the HBM pages of a block that also holds Grace
-    pages when kernels read it (section 3, "UVM blocks"). Then the unit is
-    `max(page, 2 MiB)`, the same as egm, and experts smaller than 2 MiB share blocks.
-  - `numa` is still the preferred backend, but for bandwidth now more than for granularity: GPU
-    reads of numa memory on the Grace node ran at about 360–370 GB/s, against about 90 GB/s for
-    egm `HOST_NUMA` allocations (measured by two independent implementations on the same GH200).
+  - For numa/uvm, page granularity is fine-grained enough that splitting at the nearest page
+    boundary is usually acceptable. One expert may then straddle two placements. Which side
+    gets the straddling page must be chosen explicitly (section 3).
+  - This is why `numa` is the preferred backend: page granularity places almost every model per
+    expert, while few models' slabs are 2 MiB multiples. It is also faster: GPU reads of numa
+    memory on the Grace node ran at about 360–370 GB/s, against about 90 GB/s for egm
+    `HOST_NUMA` allocations (measured by two independent implementations on the same GH200).
     See "Choosing the backend" below.
 
 ### Choosing the backend (the `auto` value): numa first, egm as fallback
 
-`numa` places at the system page size, or at the 2 MiB UVM block when SAM migration is on
-(section 3), and its Grace-side reads are about 4× faster than egm's. EGM is mapped with 2 MiB
+`numa` places at the system page size, so it supports per-expert placement for almost every
+model, and its Grace-side reads are about 4× faster than egm's. EGM is mapped with 2 MiB
 pages, and in practice that is the granularity of `cuMemCreate` and `cuMemMap`, so it supports
 per-expert placement only when every expert slab is a multiple of that size, which few models
 satisfy. Prefer `numa` whenever the system allows it, and fall back to `egm` per tensor
@@ -255,11 +250,12 @@ Why the alignment has to be explicit:
   simple but cannot produce a single mixed range. That is acceptable only if the target keeps
   per-expert tensors.
 - **Migration risk:** the NVIDIA driver can move system pages after GPU access, ignoring the
-  `mbind` policy. The concrete mechanism seen on GH200 is in "UVM blocks" below. After a
-  warm-up run, and again after sustained serving, check every placed page with
+  `mbind` policy, depending on driver version and module parameters (`nvidia_uvm`
+  `uvm_ats_mode`, `uvm_disable_sam_migration`, access-counter migration; record them). After a
+  warm-up run, and again after sustained serving with the real kernel, check every placed page with
   `move_pages(pid, n, pages, NULL, status, 0)`.
 - Grace kernels often use 64 KiB base pages. Use `sysconf(_SC_PAGESIZE)` for `mbind` and
-  `move_pages` arithmetic; the placement unit may still be larger (next subsection).
+  `move_pages` arithmetic.
 - Populate every page right after binding with `madvise(MADV_POPULATE_WRITE)` (Linux 5.14+;
   touch each page otherwise). An `ENOMEM` then surfaces at load, naming the node, instead of as
   an OOM kill or a fault later.
@@ -272,48 +268,6 @@ Why the alignment has to be explicit:
   boundaries moved. Recompute the runs from the current slab and `mbind(..., MPOL_MF_MOVE)` the
   ranges that changed, before `cudaHostRegister`.
 
-### UVM blocks: why the numa placement unit is 2 MiB on GH200
-
-Observed on GH200 (driver 620.70.10, `uvm_ats_mode=1`, `uvm_disable_sam_migration=N`,
-`numa_balancing=0`), page by page with `move_pages`:
-
-- Ranges were bound at 64 KiB pages with `MPOL_BIND | MPOL_MF_STRICT | MPOL_MF_MOVE`, then read
-  repeatedly by a Triton kernel. On 8–10 of 10 iterations, 17–30 HBM pages of a hot expert ended
-  up on the Grace node. They were always the HBM pages inside the one **2 MiB-aligned block that
-  also held Grace pages** (the tail of a GPU expert next to the head of a CPU expert).
-- Nothing else moved pages: CPU writes, H2D/D2H/D2D copies, cuBLAS matmul, idle time and
-  `cudaHostRegister` all left them in place. A bf16 tensor whose boundaries happened to fall on
-  2 MiB multiples never moved.
-- None of these stopped it: `MPOL_MF_STRICT`; `cudaHostRegister` (on ATS it pins nothing: `VmPin`
-  in `/proc/<pid>/status` stays 0 kB); `cuMemAdvise(SET_PREFERRED_LOCATION)` per run, with or
-  without `SET_ACCESSED_BY` (`HOST_NUMA` with the HBM node id is rejected with
-  `CUDA_ERROR_INVALID_VALUE`; device 0 is accepted but changes nothing).
-- Explanation consistent with all of this: UVM manages system-allocated memory in 2 MiB
-  `va_block`s and, on GPU access, consolidates a block whose pages sit on two nodes.
-
-Rule, when SAM migration is on (check `/sys/module/nvidia_uvm/parameters/`):
-
-```c
-const size_t unit = max(pg, 2u << 20);                   // placement unit: a UVM block
-// 1. align the mapping base to `unit`: over-map by `unit`, then munmap the unaligned head and tail
-// 2. compute runs with `unit` instead of `pg` (same snapping function, same rounding rule)
-// 3. mbind / move_pages still work per page inside those runs
-```
-
-- With `gpu-up`, a block shared by a GPU and a CPU expert goes to HBM, so hot experts stay whole
-  in HBM. The cost is budget precision for experts smaller than 2 MiB. In one run, FP8
-  Qwen3-30B-A3B (`w2` slab 1.5 MiB) offloaded 9.16 of 13 GiB requested, and GPTQ int4 (slabs
-  0.75–1.5 MiB) only 2.03 of 6 GiB. Report the effective bytes.
-- To recover precision, permute each layer's physical expert order so that GPU experts are
-  contiguous ("Mapping layout", option 2 in SKILL.md Phase 3). Then each tensor has at most one
-  mixed block. Targets with an expert map for expert parallelism (vLLM `expert_map`) may already
-  have the indirection. This is unverified on hardware.
-- After the fix, 0 of up to 1.77 M placed pages were off their node after serving, across
-  BF16, FP8, GPTQ and a 122B model.
-- A run with 64 KiB boundaries reported 0 misplaced pages after short generations. Short e2e
-  runs are therefore not evidence that page-granular placement is stable. Test with repeated
-  reads by the real kernel (see `experiments.md`).
-
 ### `cudaHostRegister`: needed for Triton, not for placement
 
 - **Why.** Triton's launcher validates every pointer argument with `cuPointerGetAttribute`. Plain
@@ -325,7 +279,7 @@ const size_t unit = max(pg, 2u << 20);                   // placement unit: a UV
   mapping**, once, after the last `mbind` and populate. Registering only the base granule
   crashed. `cudaHostUnregister` before `munmap`, in the same release path.
 - **What it does not do on ATS systems.** It doesn't pin (`VmPin` stays 0 kB), it didn't move
-  pages in either direction, and it doesn't stop UVM block consolidation. Read bandwidth is
+  pages in either direction, and it is no protection against driver migration. Read bandwidth is
   unchanged (about 2840 GB/s HBM and 360 GB/s Grace in one measurement). Don't rely on it for
   placement.
 - **Order.** Register after any re-bind: a registered range should not be re-bound. Assert it.
@@ -465,9 +419,6 @@ the GPU budget.
       host node, and `mbind` still returns 0 (section 3, "Transparent huge pages").
 - [ ] Placement verified only through per-node totals (`numa_maps`, `numastat`, `nvidia-smi`),
       not page by page over every placed range.
-- [ ] `numa` with SAM migration on: GPU/CPU boundaries inside a 2 MiB block, or a mapping base
-      that is not 2 MiB aligned. UVM moves the block's HBM pages to Grace on GPU reads
-      (section 3, "UVM blocks").
 - [ ] Placement checked only at load, or after a short generation, not after sustained serving
       with the real kernel.
 - [ ] Triton kernels on numa memory without `cudaHostRegister` ("Pointer argument cannot be
